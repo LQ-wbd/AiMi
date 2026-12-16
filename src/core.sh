@@ -1041,6 +1041,18 @@ del() {
         unset is_dont_get_ip
         return 1
     fi
+    # 删节点连同该节点的 .bak 凭据备份一起删 (含 .bak.<时间戳> 及撞名时的 .<pid> 后缀);
+    # 只认本节点文件名前缀, 不碰其他节点与 config.json 的备份. 更改改名删旧文件不是
+    # 删节点, 旧备份留作回滚, 不删.
+    if [[ ! $is_change ]]; then
+        local is_del_bak
+        rm -f "$is_conf_dir/$is_config_file.bak"
+        for is_del_bak in "$is_conf_dir/$is_config_file.bak."[0-9]*; do
+            [[ -e $is_del_bak ]] || continue
+            [[ ${is_del_bak##*.bak.} =~ ^[0-9]{14}(\.[0-9]+)?$ ]] && rm -f "$is_del_bak"
+        done
+        [[ -e $is_conf_dir/$is_config_file.bak ]] && warn "节点已删除, 但其 .bak 备份删除失败: $is_config_file.bak"
+    fi
     [[ ! $is_new_json && ! $is_no_restart ]] && manage restart
     [[ ! $is_no_del_msg ]] && _green "\n已删除: $is_config_file\n"
     if [[ $is_caddy ]]; then
