@@ -43,9 +43,9 @@ AiMi 围绕 sing-box 核心提供完整的节点管理能力，支持 25 种协�
 | VLESS-REALITY | VLESS + REALITY |
 | VLESS-HTTP2-REALITY | VLESS + HTTP/2 + REALITY |
 | Socks | SOCKS5 入站 |
-| AnyTLS | AnyTLS 协议 |
+| AnyTLS | AnyTLS 协议（需核心 >= 1.12.0） |
 | Mixed | HTTP + SOCKS 混合入站 |
-| Snell | Snell 协议（版本 5 或 6） |
+| Snell | Snell 协议（版本 5 或 6，需核心 >= 1.14.0） |
 | ShadowTLS | ShadowTLS 协议（版本 1/2/3，需内层协议） |
 | Naive | Naive 协议（必须用受信任证书） |
 
@@ -179,7 +179,7 @@ AiMi url Trojan-443       # 只显示指定节点的分享链接
 AiMi client VLESS-REALITY-443
 ```
 
-输出一份 sing-box 客户端配置 JSON（出站部分）。客户端 sing-box 版本需支持对应协议：Naive 需 >= 1.13.0，Snell 需 >= 1.14.0，其余协议按客户端实际支持情况。
+输出一份 sing-box 客户端配置 JSON（含 dns/route 与出站，合并时要一并带上 dns/route）。客户端 sing-box 版本需支持对应协议：Naive 需 >= 1.13.0，Snell 需 >= 1.14.0，其余协议按客户端实际支持情况。
 
 ## 4. 命令详解
 
@@ -282,7 +282,7 @@ AiMi info VLESS-REALITY-443
 AiMi client VLESS-REALITY-443
 ```
 
-输出该节点的 sing-box 客户端出站 JSON。客户端版本需支持对应协议：Naive 需 >= 1.13.0，Snell 需 >= 1.14.0。不支持生成客户端配置的节点（如 ShadowTLS）会报错。
+输出该节点的 sing-box 客户端 JSON（含 dns/route 与出站，合并时要一并带上 dns/route）。客户端版本需支持对应协议：Naive 需 >= 1.13.0，Snell 需 >= 1.14.0。不支持生成客户端配置的节点会报错。
 
 **`url [name]` —— 只显示分享链接（编码和不编码两种）**
 
@@ -348,10 +348,11 @@ AiMi dns cf         # DoH Cloudflare（h3://cloudflare-dns.com/dns-query）
 AiMi dns family     # DoH Cloudflare 家庭过滤（h3://family.cloudflare-dns.com/dns-query）
 AiMi dns set 1.1.1.1,8.8.8.8   # 自定义，多个用逗号分隔
 AiMi dns set https://dns.example.com/dns-query
+AiMi dns set local  # 用本地解析
 AiMi dns none       # 清空 DNS 设置
 ```
 
-自定义地址支持 `udp` / `tcp` / `tls` / `https` / `quic` / `h3` 等写法，也支持 `地址:端口` 和 IPv6 方括号（例如 `tls://[2606:4700:4700::1111]:853`）；DoH / DoH3 不写路径时默认补 `/dns-query`。sing-box 版本 >= 1.14 时自动用新版 DNS 配置格式，第一个自定义服务器同时设为默认 DNS（`dns.final`）和出站域名解析（`route.default_domain_resolver`）；旧版格式以第一个服务器为默认。设置时会清掉残留的 `dns.rules` / `dns.final`，非法地址直接报错、不写配置。
+自定义地址支持 `udp` / `tcp` / `tls` / `https` / `quic` / `h3` 等写法，也支持 `地址:端口` 和 IPv6 方括号（例如 `tls://[2606:4700:4700::1111]:853`）；DoH / DoH3 不写路径时默认补 `/dns-query`。sing-box 版本 >= 1.13 时自动用新版 DNS 配置格式（旧格式 1.14 已移除，更新核心/fix-config.json 时会自动迁移），第一个自定义服务器同时设为默认 DNS（`dns.final`）和出站域名解析（`route.default_domain_resolver`）；旧版格式以第一个服务器为默认。设置时会清掉残留的 `dns.rules` / `dns.final`，非法地址直接报错、不写配置。
 
 改完 DNS 会自动重启 sing-box，重启成功才报“已更新”，失败会提示检查。
 
@@ -549,7 +550,7 @@ AiMi dns set 1.1.1.1,8.8.8.8
 AiMi dns none       # 清空
 ```
 
-自定义地址支持 `udp` / `tcp` / `tls` / `https` / `quic` / `h3`，多个用逗号分隔。sing-box 版本 >= 1.14 时自动用新版 DNS 配置格式。改完自动重启 sing-box，重启成功才报“已更新”。
+自定义地址支持 `udp` / `tcp` / `tls` / `https` / `quic` / `h3`，多个用逗号分隔。sing-box 版本 >= 1.13 时自动用新版 DNS 配置格式，`AiMi dns set local` 用本地解析。改完自动重启 sing-box，重启成功才报“已更新”。
 
 ### 7.5 升级失败怎么办？
 

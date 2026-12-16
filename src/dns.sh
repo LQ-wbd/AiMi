@@ -25,11 +25,15 @@ dns_alias() {
     nosex | family)
         echo "${is_dns_list[4]}"
         ;;
+    local)
+        echo "local"
+        ;;
     esac
 }
 
 dns_new_server() {
     local is_dns_addr="$1" is_dns_tag="$2" is_dns_scheme= is_dns_rest is_dns_hostpart
+    [[ ${is_dns_addr,,} == 'local' ]] && { jq -cn '{type:"local",tag:"local",prefer_go:true}'; return; }
     local is_dns_server is_dns_port= is_dns_path= is_dns_type
     case $is_dns_addr in
     *://*)
@@ -72,12 +76,14 @@ dns_new_server() {
         --arg port "$is_dns_port" \
         '{type:$type,tag:$tag,server:$server,domain_resolver:"local"}
          + (if $port == "" then {} else {server_port:($port | tonumber)} end)
-         + (if ($type == "https" or $type == "h3") then {path:$path} else {} end)'
+         + (if ($type == "https" or $type == "h3") then {path:$path} else {} end)
+         + (if (["tls","https","quic","h3"] | index($type)) and ($server | test("^([0-9]{1,3}\\.){3}[0-9]{1,3}$") | not) and ($server | contains(":") | not) then {tls:{server_name:$server}} else {} end)'
 }
 # 校验 DNS 地址：IP（v4/v6）或域名，前面可带 scheme、后面可带端口/路径。
 # scheme 只认 udp/tcp/tls/https/quic/h3，路径只允许 https/h3，端口 1-65535。
 is_dns_addr_valid() {
     local addr="$1" scheme= rest hostpart host port= path=
+    [[ ${addr,,} == 'local' ]] && return 0
     case $addr in
     *://*)
         scheme=${addr%%://*}
@@ -98,7 +104,7 @@ is_dns_addr_valid() {
         https | h3) ;;
         *) return 1 ;;
         esac
-        [[ $path =~ ^/[A-Za-z0-9._~%/-]*$ ]] || return 1
+        [[ $path =~ ^/[A-Za-z0-9._~%/\?\&=+\;:@\!\$\(\)\*,-]*$ ]] || return 1
     fi
     host=$hostpart
     if [[ $host =~ ^\[(.*)\]:([0-9]+)$ ]]; then
@@ -181,6 +187,20 @@ dns_set() {
             [[ $is_tmp_dns_alias ]] && is_dns_use=$is_tmp_dns_alias
         fi
     fi
+    if [[ $is_dns_use != "none" ]]; then
+        refresh_core_version
+        if [[ ! $is_core_ver ]]; then
+            # 版本读不到不猜: 按已有配置格式走, 看不出就报错不写
+            if jq -e '[.dns.servers[]? | has("address")] | any' "$is_config_json" >/dev/null 2>&1; then
+                unset is_new_dns
+            elif jq -e '[.dns.servers[]? | has("type")] | any' "$is_config_json" >/dev/null 2>&1; then
+                is_new_dns=1
+            else
+                err "无法读取 sing-box 版本, 无法确定 DNS 格式, 原配置未改动."
+                return 1
+            fi
+        fi
+    fi
     if [[ $is_dns_use == "none" ]]; then
         is_tmp_dns_json=$(jq '.dns={} | del(.route.default_domain_resolver)' "$is_config_json")
     elif [[ $is_new_dns ]]; then
@@ -189,6 +209,8 @@ dns_set() {
         # 同时删掉残留的 dns.rules，避免旧规则覆盖新设置。
         is_dns_servers_json="[]"
         is_dns_count=0
+        is_dns_final_tag=
+        is_dns_has_local=
         IFS=',' read -ra is_dns_addrs <<<"$is_dns_use"
         for is_dns_addr in "${is_dns_addrs[@]}"; do
             is_dns_addr=${is_dns_addr// /}
@@ -198,7 +220,15 @@ dns_set() {
                 return 1
             }
             is_dns_count=$((is_dns_count + 1))
-            is_dns_one_json=$(dns_new_server "$is_dns_addr" "dns-$is_dns_count")
+            if [[ ${is_dns_addr,,} == 'local' ]]; then
+                [[ $is_dns_has_local ]] && continue
+                is_dns_has_local=1
+                is_dns_one_json=$(dns_new_server "$is_dns_addr" "local")
+                [[ $is_dns_final_tag ]] || is_dns_final_tag=local
+            else
+                is_dns_one_json=$(dns_new_server "$is_dns_addr" "dns-$is_dns_count")
+                [[ $is_dns_final_tag ]] || is_dns_final_tag="dns-$is_dns_count"
+            fi
             [[ $? != 0 || ! $is_dns_one_json ]] && {
                 err "无法解析 DNS 地址: $is_dns_addr"
                 return 1
@@ -213,13 +243,14 @@ dns_set() {
             err "DNS 地址无效: $is_dns_use"
             return 1
         }
-        is_dns_servers_json=$(jq '. + [{type:"local",tag:"local",prefer_go:true}]' <<<"$is_dns_servers_json")
-        is_tmp_dns_json=$(jq --argjson s "$is_dns_servers_json" '.dns.servers=$s | .dns.final="dns-1" | del(.dns.rules) | .route.default_domain_resolver="dns-1"' "$is_config_json")
+        [[ ! $is_dns_has_local ]] && is_dns_servers_json=$(jq '. + [{type:"local",tag:"local",prefer_go:true}]' <<<"$is_dns_servers_json")
+        is_tmp_dns_json=$(jq --argjson s "$is_dns_servers_json" --arg f "$is_dns_final_tag" '.dns.servers=$s | .dns.final=$f | del(.dns.rules) | .route.default_domain_resolver=$f' "$is_config_json")
     else
         # 旧版格式：final 为空时用第一个服务器，删掉残留的 final/rules
         # 与新版才有的 default_domain_resolver，避免指向不存在的 tag。
         is_dns_servers_json="[]"
         is_dns_count=0
+        is_dns_has_local=
         IFS=',' read -ra is_dns_addrs <<<"$is_dns_use"
         for is_dns_addr in "${is_dns_addrs[@]}"; do
             is_dns_addr=${is_dns_addr// /}
@@ -229,7 +260,13 @@ dns_set() {
                 return 1
             }
             is_dns_count=$((is_dns_count + 1))
-            is_dns_servers_json=$(jq --arg a "$is_dns_addr" '. + [{address:$a,address_resolver:"local"}]' <<<"$is_dns_servers_json")
+            if [[ ${is_dns_addr,,} == 'local' ]]; then
+                [[ $is_dns_has_local ]] && continue
+                is_dns_has_local=1
+                is_dns_servers_json=$(jq '. + [{tag:"local",address:"local"}]' <<<"$is_dns_servers_json")
+            else
+                is_dns_servers_json=$(jq --arg a "$is_dns_addr" '. + [{address:$a,address_resolver:"local"}]' <<<"$is_dns_servers_json")
+            fi
             [[ $? != 0 || ! $is_dns_servers_json ]] && {
                 err "DNS 配置生成失败，原配置未改动"
                 return 1
@@ -239,40 +276,19 @@ dns_set() {
             err "DNS 地址无效: $is_dns_use"
             return 1
         }
-        is_dns_servers_json=$(jq '. + [{tag:"local",address:"local"}]' <<<"$is_dns_servers_json")
+        [[ ! $is_dns_has_local ]] && is_dns_servers_json=$(jq '. + [{tag:"local",address:"local"}]' <<<"$is_dns_servers_json")
         is_tmp_dns_json=$(jq --argjson s "$is_dns_servers_json" '.dns.servers=$s | del(.dns.final, .dns.rules, .route.default_domain_resolver)' "$is_config_json")
     fi
     [[ $? != 0 || ! $is_tmp_dns_json ]] && {
         err "DNS 配置生成失败，原配置未改动"
         return 1
     }
-    # 原子写入：同目录临时文件 -> jq 校验 -> sing-box check（可用时）
-    # -> chmod 600 -> mv 替换。任一步失败都保留原配置。
-    is_tmp_dns_file=$(mktemp "$is_config_json.tmp.XXXXXX") || {
-        err "DNS 配置写入失败，原配置未改动"
-        return 1
-    }
-    if ! printf '%s\n' "$is_tmp_dns_json" >"$is_tmp_dns_file" || ! jq -e . "$is_tmp_dns_file" >/dev/null; then
-        rm -f "$is_tmp_dns_file"
-        err "DNS 配置生成失败，原配置未改动"
-        return 1
-    fi
-    if [[ -x "$is_core_bin" ]]; then
-        is_tmp_dns_check_out=$("$is_core_bin" check -c "$is_tmp_dns_file" 2>&1)
-        if [[ $? != 0 ]]; then
-            rm -f "$is_tmp_dns_file"
-            [[ $is_tmp_dns_check_out ]] && msg "$is_tmp_dns_check_out"
-            err "sing-box 配置校验失败，原配置未改动"
-            return 1
-        fi
-    fi
-    chmod 600 "$is_tmp_dns_file"
-    if ! mv -f "$is_tmp_dns_file" "$is_config_json"; then
-        rm -f "$is_tmp_dns_file"
+    # 原子写入并按实际启动方式合并校验 (core.sh 的 write_json_file)
+    if ! write_json_file "$is_config_json" "$is_tmp_dns_json"; then
         err "DNS 配置写入失败，原配置未改动"
         return 1
     fi
-    unset is_tmp_dns_json is_dns_servers_json is_dns_one_json is_dns_addrs is_dns_addr is_tmp_dns_alias is_dns_count is_tmp_dns_file is_tmp_dns_check_out
+    unset is_tmp_dns_json is_dns_servers_json is_dns_one_json is_dns_addrs is_dns_addr is_tmp_dns_alias is_dns_count is_dns_final_tag is_dns_has_local
     manage restart
     if [[ $(pgrep -f "$is_core_bin") ]]; then
         msg "\n已更新 DNS 为: $(_green "$is_dns_use")\n"

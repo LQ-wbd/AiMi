@@ -80,9 +80,21 @@ if [[ $EUID == 0 && -f "$is_tls_key" ]]; then
 fi
 # 自签证书只在真正需要时生成; core.sh 里如需在别处确保存在可直接调用此函数
 ensure_tls_cert() {
-    [[ -f "$is_tls_cer" && -f "$is_tls_key" ]] && return 0
+    # sing-box generate tls-keypair 生成 ECDSA P-256; 旧的 Ed25519 自签证书在
+    # sing-box 1.14 Chrome QUIC 指纹下 Hysteria2 握手会失败, 检测到就换新并备份旧的
+    if [[ -f "$is_tls_cer" && -f "$is_tls_key" ]]; then
+        if [[ $(type -P openssl) ]] && openssl x509 -in "$is_tls_cer" -noout -text 2>/dev/null | grep -qi 'ED25519'; then
+            warn "检测到 Ed25519 自签证书, 重新生成 ECDSA 证书 (旧证书备份为 tls.cer.bak/tls.key.bak)."
+            cp -f "$is_tls_cer" "$is_tls_cer.bak" && chmod 644 "$is_tls_cer.bak"
+            cp -f "$is_tls_key" "$is_tls_key.bak" && chmod 600 "$is_tls_key.bak"
+            rm -f "$is_tls_cer" "$is_tls_key"
+        else
+            return 0
+        fi
+    fi
     [[ -x "$is_core_bin" ]] || return 1
     local tls_tmp tls_key_tmp tls_cer_tmp
+    mkdir -p "$is_core_dir/bin" "$(dirname "$is_tls_cer")" || return 1
     tls_tmp=$(mktemp "$is_core_dir/bin/.tls.XXXXXX") || return 1
     tls_key_tmp=$(mktemp "$is_core_dir/bin/.tls-key.XXXXXX") || { rm -f "$tls_tmp"; return 1; }
     tls_cer_tmp=$(mktemp "$is_core_dir/bin/.tls-cer.XXXXXX") || { rm -f "$tls_tmp" "$tls_key_tmp"; return 1; }

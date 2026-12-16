@@ -119,10 +119,16 @@ ver_ge() {
     return 0
 }
 
-[[ ! $is_core_ver && -x $is_core_bin ]] && is_core_ver=$($is_core_bin version 2>/dev/null | head -n1 | egrep -o '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -n1)
-
-unset is_new_dns
-ver_ge "${is_core_ver:-0}" 1.14.0 && is_new_dns=1
+refresh_core_version() {
+    is_core_ver=
+    [[ -x $is_core_bin ]] && is_core_ver=$($is_core_bin version 2>/dev/null | head -n1 | egrep -o '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -n1)
+    unset is_new_dns
+    # 新 DNS 格式 1.12 引入、prefer_go 1.13 引入、旧格式 1.14 移除; 1.13 起统一写新格式.
+    # 版本读不到时不猜格式 (is_new_dns 为空), 由调用方按已有配置判断或报错, 避免写坏.
+    [[ $is_core_ver ]] && ver_ge "$is_core_ver" 1.13.0 && is_new_dns=1
+    return 0
+}
+refresh_core_version
 
 
 
@@ -155,6 +161,24 @@ url_decode() {
 is_valid_host() {
     [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
 }
+# 协议版本门槛: Snell 1.14 新增, AnyTLS 1.12 新增. 已知旧核心明确报错不生成;
+# 版本读不到时不拦 (写入 check 会兜底), 避免误杀.
+check_protocol_version() {
+    case ${1,,} in
+    snell*)
+        if [[ $is_core_ver ]] && ! ver_ge "$is_core_ver" 1.14.0; then
+            err "Snell 需要 sing-box >= 1.14.0, 当前版本: $is_core_ver, 请先更新核心."
+            return 1
+        fi
+        ;;
+    anytls*)
+        if [[ $is_core_ver ]] && ! ver_ge "$is_core_ver" 1.12.0; then
+            err "AnyTLS 需要 sing-box >= 1.12.0, 当前版本: $is_core_ver, 请先更新核心."
+            return 1
+        fi
+        ;;
+    esac
+}
 # 清掉上一轮操作留下的单节点状态, 避免第二次添加/更改沿用上次的协议/端口/UUID/密码等.
 # is_tls_key/is_tls_cer/is_http_port/is_https_port 是环境默认值, 恢复成 init 读到的实际值.
 # 模式标志 (is_gen/is_no_auto_tls/is_main_start/is_no_restart/is_new_install) 不动.
@@ -164,6 +188,125 @@ reset_node_state() {
     is_tls_cer=$is_default_tls_cer
     is_http_port=$is_default_http_port
     is_https_port=$is_default_https_port
+}
+# 把旧格式 DNS (servers[].address) 迁到新格式, 并修复 dns.final /
+# route.default_domain_resolver / dns.rules / outbound domain_resolver 的悬空 tag.
+# 输入输出都是完整 config JSON 字符串; 不支持的旧写法返回 1 且不输出.
+migrate_legacy_dns_json() {
+    jq -ce '
+      def is_ip: test("^([0-9]{1,3}\\.){3}[0-9]{1,3}$") or contains(":");
+      def parse_addr:
+        if . == "local" then {type:"local"}
+        elif startswith("dhcp://") then
+          (.[7:]) as $i | {type:"dhcp"} + (if $i == "" or $i == "auto" then {} else {interface:$i} end)
+        elif . == "fakeip" then {type:"fakeip"}
+        elif test("^(rcode|hosts)://") then error("unsupported legacy dns")
+        else
+          (capture("^(?:(?<scheme>[A-Za-z][A-Za-z0-9+.-]*)://)?(?<rest>.+)$")) as $m
+          | ($m.scheme // "udp" | ascii_downcase) as $scheme
+          | if (["udp","tcp","tls","https","quic","h3"] | index($scheme)) == null then error("unsupported legacy dns scheme") else . end
+          | ($m.rest | capture("^(?<hostpart>[^/]*)(?<path>/.*)?$")) as $r
+          | ($r.hostpart | capture("^(?:\\[(?<bhost>[^\\]]+)\\]|(?<host>[^:]+))(?::(?<port>[0-9]+))?$") // error("bad legacy dns address")) as $h
+          | (($h.bhost // $h.host)) as $server
+          | {type:$scheme, server:$server}
+            + (if $h.port then {server_port:($h.port|tonumber)} else {} end)
+            + (if $scheme == "https" or $scheme == "h3" then {path:($r.path // "/dns-query")} else {} end)
+            + (if (["tls","https","quic","h3"] | index($scheme)) and ($server | is_ip | not) then {tls:{server_name:$server}} else {} end)
+        end;
+      if (.dns.servers | type) != "array" then .
+      else
+        (.dns.servers |= [
+          to_entries[] | .key as $i | .value as $s
+          | if ($s | has("address")) then
+              (($s.address | tostring | parse_addr) as $n
+               | ($s.tag // (if $n.type == "local" then "local" else "dns-\($i+1)" end)) as $tag
+               | $n + {tag:$tag}
+                 + (if $n.type == "local" then {prefer_go:true} else {} end)
+                 + (if $s.address_resolver then {domain_resolver:$s.address_resolver}
+                    elif $n.server and ($n.server | is_ip | not) then {domain_resolver:"local"} else {} end)
+                 + (if $s.detour then {detour:$s.detour} else {} end)
+                 + (if $n.type == "fakeip" then ($s | with_entries(select(.key == "inet4_range" or .key == "inet6_range"))) else {} end))
+            else $s end
+        ])
+        | ([.dns.servers[]?.tag] ) as $tags
+        | (if (.dns.final as $df | $df and ($tags | index($df))) then .dns.final
+           else ([.dns.servers[]? | select(.type != "local") | .tag][0] // ([.dns.servers[]?.tag][0] // null)) end) as $final
+        | if $final then .dns.final = $final else del(.dns.final) end
+        | if (([.dns.servers[]? | select(.domain_resolver == "local")] | length) > 0)
+             and (([.dns.servers[]?.tag] | index("local")) | not)
+          then .dns.servers += [{type:"local",tag:"local",prefer_go:true}] else . end
+        | ([.dns.servers[]?.tag]) as $tags2
+        | if (.route.default_domain_resolver as $rd | $rd and ($tags2 | index($rd))) then .
+          elif $final then .route.default_domain_resolver = $final
+          else del(.route.default_domain_resolver) end
+        | if (.dns.rules | type) == "array" and $final then
+            .dns.rules = (.dns.rules | map(if (.server as $srv | $srv and (($tags2 | index($srv)) | not)) then .server = $final else . end))
+          else . end
+        | if (.outbounds | type) == "array" and $final then
+            .outbounds = (.outbounds | map(
+              if (.domain_resolver | type) == "string" and (.domain_resolver as $dr | (($tags2 | index($dr)) | not)) then .domain_resolver = $final
+              elif (.domain_resolver | type) == "object" and (.domain_resolver.server as $dr | $dr and (($tags2 | index($dr)) | not)) then .domain_resolver.server = $final
+              else . end))
+          else . end
+      end
+    ' <<<"$1"
+}
+# 校验候选配置: 优先按实际启动方式合并校验 (-c config.json -C conf目录).
+# 合并校验失败但改动前基线也失败时, 说明是既有配置问题: 候选单文件通过就放行并警告,
+# 否则 fix 一个节点会被其他坏节点永远挡住. 基线通过而候选合并失败则拒绝.
+check_json_candidate() {
+    local is_cj_dest=$1 is_cj_tmp=$2 is_cj_out is_cj_stage is_cj_base_out
+    [[ -x $is_core_bin ]] || return 0
+    if [[ $is_cj_dest == "$is_config_json" && -d $is_conf_dir ]]; then
+        if is_cj_out=$("$is_core_bin" check -c "$is_cj_tmp" -C "$is_conf_dir" 2>&1); then
+            return 0
+        fi
+        if [[ -f $is_config_json ]] && ! "$is_core_bin" check -c "$is_config_json" -C "$is_conf_dir" >/dev/null 2>&1; then
+            if "$is_core_bin" check -c "$is_cj_tmp" >/dev/null 2>&1; then
+                warn "现有合并配置校验本就不通过 (与本次改动无关), 已按单文件校验放行, 请尽快修复其他配置."
+                return 0
+            fi
+        fi
+        warn "配置未通过 $is_core_name 合并 check, 原配置未改动.${is_cj_out:+\n$is_cj_out}"
+        return 1
+    fi
+    if [[ $(dirname "$is_cj_dest") == "$is_conf_dir" && -d $is_conf_dir ]]; then
+        is_cj_stage=$(mktemp -d) || return 1
+        local is_cj_f
+        for is_cj_f in "$is_conf_dir"/*.json; do
+            [[ -e $is_cj_f ]] || continue
+            [[ $is_cj_f == "$is_cj_dest" ]] && continue
+            cp -f "$is_cj_f" "$is_cj_stage/" || { rm -rf "$is_cj_stage"; return 1; }
+        done
+        cp -f "$is_cj_tmp" "$is_cj_stage/$(basename "$is_cj_dest")" || { rm -rf "$is_cj_stage"; return 1; }
+        if [[ -f $is_config_json ]]; then
+            is_cj_out=$("$is_core_bin" check -c "$is_config_json" -C "$is_cj_stage" 2>&1)
+        else
+            is_cj_out=$("$is_core_bin" check -C "$is_cj_stage" 2>&1)
+        fi
+        if [[ $? == 0 ]]; then
+            rm -rf "$is_cj_stage"
+            return 0
+        fi
+        # 基线: 现有 config + conf (含旧版目标文件); 基线也坏则单文件通过放行
+        if [[ -f $is_config_json ]]; then
+            "$is_core_bin" check -c "$is_config_json" -C "$is_conf_dir" >/dev/null 2>&1
+        else
+            "$is_core_bin" check -C "$is_conf_dir" >/dev/null 2>&1
+        fi
+        if [[ $? != 0 ]] && "$is_core_bin" check -c "$is_cj_tmp" >/dev/null 2>&1; then
+            rm -rf "$is_cj_stage"
+            warn "现有合并配置校验本就不通过 (与本次改动无关), 已按单文件校验放行, 请尽快修复其他配置."
+            return 0
+        fi
+        rm -rf "$is_cj_stage"
+        warn "配置未通过 $is_core_name 合并 check, 原配置未改动.${is_cj_out:+\n$is_cj_out}"
+        return 1
+    fi
+    if ! is_cj_out=$("$is_core_bin" check -c "$is_cj_tmp" 2>&1); then
+        warn "配置未通过 $is_core_name check, 原配置未改动.${is_cj_out:+\n$is_cj_out}"
+        return 1
+    fi
 }
 # 原子写 JSON 配置: 同目录临时文件 -> jq 校验 -> sing-box check (核心存在时) -> 600 -> mv.
 # 覆盖已有文件且内容不同时先备份为 .bak (600). 任一步失败不改动原文件, 返回 1.
@@ -182,12 +325,9 @@ write_json_file() {
         warn "生成的配置不是有效 JSON, 原配置未改动."
         return 1
     fi
-    if [[ -x $is_core_bin ]]; then
-        if ! is_wj_out=$("$is_core_bin" check -c "$is_wj_tmp" 2>&1); then
-            rm -f "$is_wj_tmp"
-            warn "配置未通过 $is_core_name check, 原配置未改动.${is_wj_out:+\n$is_wj_out}"
-            return 1
-        fi
+    if ! check_json_candidate "$is_wj_dest" "$is_wj_tmp"; then
+        rm -f "$is_wj_tmp"
+        return 1
     fi
     if [[ -f $is_wj_dest ]] && ! cmp -s "$is_wj_tmp" "$is_wj_dest" 2>/dev/null; then
         cp -f "$is_wj_dest" "$is_wj_dest.bak" && chmod 600 "$is_wj_dest.bak"
@@ -421,6 +561,7 @@ ask() {
 create() {
     case $1 in
     server)
+        check_protocol_version "$2" || return 1
         get new
         # host 会拼进文件名, 必须先验域名格式, 拒绝 / .. 空格等写到 conf 目录外
         if [[ $host ]] && ! is_valid_host "$host"; then
@@ -485,7 +626,8 @@ create() {
         get info "$2"
         get client-json
         [[ ! $is_client_id_json ]] && err "($is_config_name) 不支持生成客户端配置."
-        is_new_json=$(jq -n --arg tag "$is_config_name" --argjson ob "$is_client_id_json" '{outbounds: [($ob | if type == "array" then .[] else .tag = $tag end)]}')
+        # 带完整 dns+route: 出站的 domain_resolver=local 有对应服务器, 单独合并出站时也要一并带上
+        is_new_json=$(jq -n --arg tag "$is_config_name" --argjson ob "$is_client_id_json" '{dns:{servers:[{type:"local",tag:"local"}],final:"local"},route:{default_domain_resolver:"local"},outbounds: [($ob | if type == "array" then .[] else .tag = $tag end)]}')
         [[ $? != 0 || ! $is_new_json ]] && err "生成客户端配置失败."
         msg "
 ------------- $is_config_name & 客户端配置 (AiMi) -------------"
@@ -504,31 +646,34 @@ create() {
         [[ ! $is_no_restart ]] && manage restart caddy
         ;;
     config.json)
+        refresh_core_version
         is_log='log:{output:"/var/log/'$is_core'/access.log",level:"info","timestamp":true}'
         is_dns_route=
         if [[ $is_new_dns ]]; then
-
-
             is_dns='dns:{servers:[{type:"local",tag:"local",prefer_go:true}]}'
             is_dns_route='route:{default_domain_resolver:"local"},'
         else
+            # 旧核心或版本读不到: dns:{} 两边都合法, 不猜新格式写坏
             is_dns='dns:{}'
         fi
         is_ntp='ntp:{"enabled":true,"server":"time.apple.com"},'
-        if [[ -f $is_config_json ]]; then
-            [[ $(jq .ntp.enabled "$is_config_json" 2>/dev/null) != "true" ]] && is_ntp=
-        else
-            [[ ! $is_ntp_on ]] && is_ntp=
-        fi
+        [[ ! -f $is_config_json && ! $is_ntp_on ]] && is_ntp=
         is_outbounds='outbounds:[{tag:"direct",type:"direct"}]'
         is_server_config_json=$(jq "{$is_log,$is_dns,$is_ntp${is_dns_route}$is_outbounds}" <<<{})
         [[ $? != 0 || ! $is_server_config_json ]] && { err "生成 config.json 失败, 原配置未改动."; return 1; }
-        # 重生成时保留用户已有的 dns/route (非空才保留: 旧版 dns:{} 要升级成新默认,
-        # 保留空 dns 会让新版核心没有默认解析器). 保留了自定义 dns 但没有 route 时,
-        # 若自定义 dns 里没有 local 标签, 去掉新 route 里对 local 的引用避免 check 失败.
+        # 重生成时保留用户已有的 dns/route/ntp/outbounds (dns 非空才保留: 旧版 dns:{}
+        # 要升级成新默认). ntp 整段保留, 自定义 server/开关不被重置.
         if [[ -f $is_config_json ]] && jq -e . "$is_config_json" >/dev/null 2>&1; then
-            is_server_config_json=$(jq --argjson new "$is_server_config_json" '. as $o | $new | if (($o.dns // {}) | length > 0) then .dns = $o.dns else . end | if (($o.route // {}) | length > 0) then .route = $o.route elif (($o.dns // {}) | length > 0) and (([$o.dns.servers[]?.tag] | index("local")) | not) then del(.route) else . end' "$is_config_json")
+            is_server_config_json=$(jq --argjson new "$is_server_config_json" '. as $o | $new | if (($o.dns // {}) | length > 0) then .dns = $o.dns else . end | if (($o.route // {}) | length > 0) then .route = $o.route elif (($o.dns // {}) | length > 0) and (([$o.dns.servers[]?.tag] | index("local")) | not) then del(.route) else . end | if ($o | has("ntp")) then .ntp = $o.ntp else . end | if (($o.outbounds // []) | length > 0) then .outbounds = $o.outbounds else . end' "$is_config_json")
             [[ $? != 0 || ! $is_server_config_json ]] && { err "合并已有 dns/route 失败, 原配置未改动."; return 1; }
+        fi
+        # 新核心下把保留下来的旧格式 DNS 迁到新格式, 并修复悬空 tag
+        if [[ $is_new_dns ]]; then
+            is_migrated_json=$(migrate_legacy_dns_json "$is_server_config_json") || {
+                err "旧格式 DNS 无法自动迁移, 原配置未改动, 请手动按 sing-box 新格式改 $is_config_json 的 dns.servers."
+                return 1
+            }
+            is_server_config_json=$is_migrated_json
         fi
         write_json_file "$is_config_json" "$is_server_config_json" || { err "写入 config.json 失败, 原配置未改动."; return 1; }
         [[ ! $is_no_restart ]] && manage restart
@@ -996,6 +1141,7 @@ add() {
         esac
     fi
     [[ ! $is_new_protocol ]] && ask set_protocol
+    check_protocol_version "$is_new_protocol" || return 1
     case ${is_new_protocol,,} in
     snell*)
         is_use_port=$2
@@ -1391,17 +1537,19 @@ add_relay() {
     relay_server_j=$(jq -n --arg v "$relay_server" '$v')
     relay_server_password_j=$(jq -n --arg v "$relay_server_password" '$v')
     relay_method_j=$(jq -n --arg v "$relay_method" '$v')
+    is_tls_key_j=$(jq -n --arg v "$is_tls_key" '$v')
+    is_tls_cer_j=$(jq -n --arg v "$is_tls_cer" '$v')
     case $relay_net in
     hysteria2)
-        is_relay_inbound="type:\"hysteria2\",listen:\"$is_listen_addr\",listen_port:$relay_port,users:[{password:$relay_password_j}],tls:{enabled:true,alpn:[\"h3\"],key_path:\"$is_tls_key\",certificate_path:\"$is_tls_cer\"}"
+        is_relay_inbound="type:\"hysteria2\",listen:\"$is_listen_addr\",listen_port:$relay_port,users:[{password:$relay_password_j}],tls:{enabled:true,alpn:[\"h3\"],key_path:$is_tls_key_j,certificate_path:$is_tls_cer_j}"
         is_relay_outbound="type:\"hysteria2\",server:$relay_server_j,server_port:$relay_server_port,password:$relay_server_password_j,tls:{enabled:true,alpn:[\"h3\"],insecure:true}"
         ;;
     trojan)
-        is_relay_inbound="type:\"trojan\",listen:\"$is_listen_addr\",listen_port:$relay_port,users:[{password:$relay_password_j}],tls:{enabled:true,key_path:\"$is_tls_key\",certificate_path:\"$is_tls_cer\"}"
+        is_relay_inbound="type:\"trojan\",listen:\"$is_listen_addr\",listen_port:$relay_port,users:[{password:$relay_password_j}],tls:{enabled:true,key_path:$is_tls_key_j,certificate_path:$is_tls_cer_j}"
         is_relay_outbound="type:\"trojan\",server:$relay_server_j,server_port:$relay_server_port,password:$relay_server_password_j,tls:{enabled:true,insecure:true}"
         ;;
     tuic)
-        is_relay_inbound="type:\"tuic\",listen:\"$is_listen_addr\",listen_port:$relay_port,users:[{uuid:$relay_password_j,password:$relay_password_j}],congestion_control:\"bbr\",tls:{enabled:true,alpn:[\"h3\"],key_path:\"$is_tls_key\",certificate_path:\"$is_tls_cer\"}"
+        is_relay_inbound="type:\"tuic\",listen:\"$is_listen_addr\",listen_port:$relay_port,users:[{uuid:$relay_password_j,password:$relay_password_j}],congestion_control:\"bbr\",tls:{enabled:true,alpn:[\"h3\"],key_path:$is_tls_key_j,certificate_path:$is_tls_cer_j}"
         is_relay_outbound="type:\"tuic\",server:$relay_server_j,server_port:$relay_server_port,uuid:$relay_server_password_j,password:$relay_server_password_j,congestion_control:\"bbr\",tls:{enabled:true,alpn:[\"h3\"],insecure:true}"
         ;;
     ss | shadowsocks)
@@ -1538,12 +1686,12 @@ get_client_json() {
         fi
         if [[ $is_client_type == 'shadowtls' ]]; then
             [[ $is_stls_inner_method && $is_stls_inner_password ]] || return
-            is_client_id_json=$(jq -n --arg server "$is_addr" --argjson port "$port" --arg method "$is_stls_inner_method" --arg innerpass "$is_stls_inner_password" --arg password "$password" --argjson ver "${is_ver:-3}" --arg handshake "${is_handshake%%:*}" '[{tag:"ss-out",type:"shadowsocks",method:$method,password:$innerpass,detour:"shadowtls-out"}, ({tag:"shadowtls-out",type:"shadowtls",server:$server,server_port:$port,version:$ver,tls:{enabled:true,server_name:$handshake}} + (if $ver == 1 then {} else {password:$password} end))]')
+            is_client_id_json=$(jq -n --arg server "$is_addr" --argjson port "$port" --arg method "$is_stls_inner_method" --arg innerpass "$is_stls_inner_password" --arg password "$password" --argjson ver "${is_ver:-3}" --arg handshake "$is_stls_handshake_addr" '[{tag:"ss-out",type:"shadowsocks",method:$method,password:$innerpass,detour:"shadowtls-out"}, ({tag:"shadowtls-out",type:"shadowtls",server:$server,server_port:$port,version:$ver,domain_resolver:"local",tls:{enabled:true,server_name:$handshake}} + (if $ver == 1 then {} else {password:$password} end))]')
             return
         fi
         # 全部字段经 jq --arg 传入, 密码/路径含引号空格也不会搞坏 JSON
         is_client_id_json=$(jq -n --arg type "$is_client_type" --arg server "$is_addr" --argjson port "$port" --arg uuid "$uuid" --arg password "$password" --arg username "$is_socks_user" --arg userpass "$is_socks_pass" --arg method "$ss_method" --arg sspass "$ss_password" --argjson snellver "$is_client_snell_ver" --arg net "$net" --arg nettype "$net_type" --arg host "$host" --arg path "$path" --arg servername "${host:-$is_addr}" --arg realityname "$is_servername" --arg pubkey "$is_public_key" --argjson insecure "$is_insecure_bool" --argjson reality "$is_reality_bool" '
-            {tag:"client",type:$type,server:$server,server_port:$port}
+            {tag:"client",type:$type,server:$server,server_port:$port,domain_resolver:"local"}
             + (if $type == "vmess" then {uuid:$uuid,security:"auto",alter_id:0}
                elif $type == "vless" then {uuid:$uuid} + (if $reality and (($nettype | contains("http")) | not) then {flow:"xtls-rprx-vision"} else {} end)
                elif $type == "tuic" then {uuid:$uuid,password:$password,congestion_control:"bbr"}
@@ -1552,7 +1700,7 @@ get_client_json() {
                elif $type == "snell" then {psk:$password,version:$snellver}
                elif $type == "naive" then {username:$username,password:$userpass}
                else {password:$password} end)
-            + (if $net == "ws" then {transport:({type:"ws",path:$path} + (if $host != "" then {headers:{host:$host}} else {} end))}
+            + (if $net == "ws" then {transport:({type:"ws",path:$path,max_early_data:2048,early_data_header_name:"Sec-WebSocket-Protocol"} + (if $host != "" then {headers:{host:$host}} else {} end))}
                elif $net == "h2" or $net == "http" then {transport:({type:"http"} + (if $path != "" then {path:$path} else {} end) + (if $host != "" then {host:[$host]} else {} end))}
                elif $net == "httpupgrade" then {transport:({type:"httpupgrade",path:$path} + (if $host != "" then {host:$host} else {} end))}
                elif $net == "quic" then {transport:{type:"quic"}}
@@ -1660,7 +1808,7 @@ get_info() {
             jq -e . <<<"$is_json_str" &>/dev/null
             [[ $? != 0 ]] && err "无法读取此文件: $is_config_file"
             is_up_var_set=(null is_protocol port uuid password username ss_method ss_password door_port door_addr net_type path host is_servername is_private_key is_tls_key_json is_tls_cer_json is_ver is_psk is_handshake is_handshake_port is_public_key)
-            is_json_queries=('.inbounds[0].type' '.inbounds[0].listen_port' '.inbounds[0].users[0].uuid' '.inbounds[0].users[0].password' '.inbounds[0].users[0].username' '.inbounds[0].method' '.inbounds[0].password' '.inbounds[0].override_port' '.inbounds[0].override_address' '.inbounds[0].transport.type' '.inbounds[0].transport.path' '.inbounds[0].transport.headers.host' '.inbounds[0].tls.server_name' '.inbounds[0].tls.reality.private_key' '.inbounds[0].tls.key_path' '.inbounds[0].tls.certificate_path' '.inbounds[0].version' '.inbounds[0].psk' '.inbounds[0].handshake.server' '.inbounds[0].handshake.server_port' '.outbounds[1].tag')
+            is_json_queries=('.inbounds[0].type' '.inbounds[0].listen_port' '.inbounds[0].users[0].uuid' '.inbounds[0].users[0].password' '.inbounds[0].users[0].username' '.inbounds[0].method' '.inbounds[0].password' '.inbounds[0].override_port' '.inbounds[0].override_address' '.inbounds[0].transport.type' '.inbounds[0].transport.path' '((.inbounds[0].transport.host // .inbounds[0].transport.headers.host // empty) | if type == "array" then .[0] else . end)' '.inbounds[0].tls.server_name' '.inbounds[0].tls.reality.private_key' '.inbounds[0].tls.key_path' '.inbounds[0].tls.certificate_path' '.inbounds[0].version' '.inbounds[0].psk' '.inbounds[0].handshake.server' '.inbounds[0].handshake.server_port' '.outbounds[1].tag')
             [[ $is_debug ]] && msg "\n------------- debug: $is_config_file -------------"
             i=0
             for is_json_q in "${is_json_queries[@]}"; do
@@ -1668,7 +1816,9 @@ get_info() {
                 printf -v "${is_up_var_set[$i]}" '%s' "$(jq -r "$is_json_q // empty" <<<"$is_json_str")"
                 [[ $is_debug ]] && msg "$i-${is_up_var_set[$i]}: ${!is_up_var_set[$i]}"
             done
-            [[ $is_handshake && $is_handshake_port && $is_handshake_port != 443 ]] && is_handshake="$is_handshake:$is_handshake_port"
+            if [[ $is_handshake && $is_handshake_port && $is_handshake_port != 443 ]]; then
+                [[ $is_handshake == *:* ]] && is_handshake="[$is_handshake]:$is_handshake_port" || is_handshake="$is_handshake:$is_handshake_port"
+            fi
             unset is_handshake_port
 
             [[ $is_tls_key_json ]] && is_tls_key=$is_tls_key_json
@@ -1714,7 +1864,9 @@ get_protocol() {
         case $is_lower in
         vmess*)
             is_protocol=vmess
-            [[ $is_lower =~ "tcp" || ! $net_type && $is_up_var_set ]] && net=tcp && json_str=$is_users
+            # 只认协议名: vmess-tcp 或 info 读到的 vmess- (无 transport) 才是 TCP;
+            # 不能看 net_type/is_up_var_set 状态, 改协议时会把 VMess-WS 误判成 TCP 吞掉 transport
+            [[ $is_lower == 'vmess-tcp' || $is_lower == 'vmess-' || $is_lower == 'vmess' ]] && net=tcp && json_str=$is_users
             ;;
         vless*)
             is_protocol=vless
@@ -1759,6 +1911,8 @@ get_protocol() {
         direct*)
             net=direct
             is_protocol=$net
+            [[ $door_addr ]] || { err "Direct 目标地址不能为空."; return 1; }
+            [[ $door_port =~ ^[0-9]+$ ]] && ((10#$door_port >= 1 && 10#$door_port <= 65535)) || { err "Direct 目标端口不正确: $door_port"; return 1; }
             json_str="override_port:$door_port,override_address:$door_addr_j"
             ;;
         socks*)
@@ -1793,10 +1947,15 @@ get_protocol() {
             [[ ! $password ]] && password=$uuid
             password_j=$(jq -n --arg v "$password" '$v')
             [[ ! $is_ver ]] && is_ver=5
-            [[ $is_ver != 5 && $is_ver != 6 ]] && err "Snell 版本只能是 5 或 6, 当前: $is_ver"
-            [[ $is_ver == 6 && ${#password} -lt 12 ]] && {
-                err "Snell v6 的 psk 长度至少需要 12 个字符, 当前长度: ${#password}"
-            }
+            [[ $is_ver != 5 && $is_ver != 6 ]] && { err "Snell 版本只能是 5 或 6, 当前: $is_ver"; return 1; }
+            if [[ $is_ver == 6 ]]; then
+                is_psk_bytes=$(printf %s "$password" | wc -c)
+                is_psk_bytes=${is_psk_bytes// /}
+                [[ $is_psk_bytes -lt 12 || $is_psk_bytes -gt 255 ]] && {
+                    err "Snell v6 的 psk 长度需要 12-255 字节, 当前: $is_psk_bytes 字节"
+                    return 1
+                }
+            fi
             json_str="version:$is_ver,psk:$password_j"
             ;;
         shadowtls*)
@@ -1809,17 +1968,28 @@ get_protocol() {
             [[ ! $is_ver ]] && is_ver=3
             [[ $is_ver != 1 && $is_ver != 2 && $is_ver != 3 ]] && {
                 err "ShadowTLS 版本只能是 1, 2 或 3, 当前: $is_ver"
+                return 1
             }
             [[ ! $is_handshake ]] && is_handshake=$is_random_servername
-            is_stls_handshake_addr=${is_handshake%%:*}
-            if [[ $is_stls_handshake_addr == $is_handshake ]]; then
+            # 握手地址: 域名/IPv4/IPv6, 可带端口 (IPv6 带端口写 [addr]:port)
+            if [[ $is_handshake =~ ^\[(.+)\]:([0-9]+)$ ]]; then
+                is_stls_handshake_addr=${BASH_REMATCH[1]}
+                is_stls_handshake_port=${BASH_REMATCH[2]}
+            elif [[ $is_handshake =~ ^\[(.+)\]$ ]]; then
+                is_stls_handshake_addr=${BASH_REMATCH[1]}
                 is_stls_handshake_port=443
+            elif [[ $is_handshake =~ ^([^:]+):([0-9]+)$ ]]; then
+                is_stls_handshake_addr=${BASH_REMATCH[1]}
+                is_stls_handshake_port=${BASH_REMATCH[2]}
             else
-                is_stls_handshake_port=${is_handshake##*:}
-                [[ ! $(grep -E '^[0-9]+$' <<<"$is_stls_handshake_port") || $is_stls_handshake_port -lt 1 || $is_stls_handshake_port -gt 65535 ]] && {
-                    err "($is_handshake) 不是一个有效的握手地址, 例如: www.bing.com 或 www.bing.com:443"
-                }
+                is_stls_handshake_addr=$is_handshake
+                is_stls_handshake_port=443
             fi
+            if [[ $is_stls_handshake_port -lt 1 || $is_stls_handshake_port -gt 65535 ]] || ! { is_valid_host "$is_stls_handshake_addr" || [[ $is_stls_handshake_addr =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || [[ $is_stls_handshake_addr =~ ^[0-9a-fA-F:]+$ && $is_stls_handshake_addr == *:* ]]; }; then
+                err "($is_handshake) 不是一个有效的握手地址, 例如: www.bing.com 或 www.bing.com:443"
+                return 1
+            fi
+            [[ $is_ver == 1 ]] && password=
             is_stls_handshake_addr_j=$(jq -n --arg v "$is_stls_handshake_addr" '$v')
             is_stls_handshake="handshake:{server:$is_stls_handshake_addr_j,server_port:$is_stls_handshake_port}"
             case $is_ver in
@@ -1850,10 +2020,11 @@ get_protocol() {
             ;;
         esac
         [[ $net ]] && return
+        is_path_host_json=
         [[ $host && $is_lower =~ "tls" ]] && {
             [[ ! $path ]] && path="/$uuid"
             path_j=$(jq -n --arg v "$path" '$v')
-            is_path_host_json=",path:$path_j,headers:{host:$host_j}"
+            is_path_host_json=",path:$path_j"
         }
         case $is_lower in
         *quic*)
@@ -1862,7 +2033,7 @@ get_protocol() {
             ;;
         *ws*)
             net=ws
-            is_json_add="transport:{type:\"$net\"$is_path_host_json,early_data_header_name:\"Sec-WebSocket-Protocol\"}"
+            is_json_add="transport:{type:\"$net\"$is_path_host_json${host:+,headers:{host:$host_j}},max_early_data:2048,early_data_header_name:\"Sec-WebSocket-Protocol\"}"
             ;;
         *reality*)
             net=reality
@@ -1880,7 +2051,12 @@ get_protocol() {
         *http* | *h2*)
             net=http
             [[ $is_lower =~ "up" ]] && net=httpupgrade
-            is_json_add="transport:{type:\"$net\"$is_path_host_json}"
+            # host 写官方校验字段 transport.host (http 数组 / httpupgrade 字符串), 不写 headers.host
+            if [[ $net == 'httpupgrade' ]]; then
+                is_json_add="transport:{type:\"$net\"$is_path_host_json${host:+,host:$host_j}}"
+            else
+                is_json_add="transport:{type:\"$net\"${host:+,host:[$host_j]}$is_path_host_json}"
+            fi
             [[ $is_lower =~ "h2" || ! $is_lower =~ "httpupgrade" && $host ]] && {
                 net=h2
 
@@ -2016,7 +2192,7 @@ info_transport() {
             fi
             is_info_uuid=$uuid
             [[ $is_protocol == 'vmess' ]] && {
-                is_vmess_url=$(jq -cn --arg ps "AiMi-$net-$host" --arg add "$is_addr" --arg port "$is_tmp_info_port" --arg id "$uuid" --arg net "$net" --arg host "$host" --arg path "$path" '{v:2,ps:$ps,add:$add,port:$port,id:$id,aid:"0",net:$net,host:$host,path:$path,tls:"tls"}')
+                is_vmess_url=$(jq -cn --arg ps "AiMi-$net-$host" --arg add "$is_addr" --arg port "$is_tmp_info_port" --arg id "$uuid" --arg net "$net" --arg host "$host" --arg path "$path" '{v:"2",ps:$ps,add:$add,port:$port,id:$id,aid:"0",net:$net,host:$host,path:$path,tls:"tls"}')
                 is_url=vmess://$(printf %s "$is_vmess_url" | base64 -w 0)
             } || {
                 [[ $is_protocol == "trojan" ]] && {
@@ -2024,7 +2200,14 @@ info_transport() {
                     is_can_change=(0 1 2 3 4)
                     is_info_show=(0 1 2 10 4 6 7 8)
                 }
-                is_url="$is_protocol://$(url_encode "$is_info_uuid")@$(url_addr "$host"):$is_tmp_info_port?encryption=none&security=tls&type=$net&host=$(url_encode "$host")&path=$(url_encode "$path")#AiMi-$net-$host"
+                if [[ $is_protocol == 'trojan' ]]; then
+                    is_url="$is_protocol://$(url_encode "$is_info_uuid")@$(url_addr "$host"):$is_tmp_info_port?security=tls&type=$net&host=$(url_encode "$host")&path=$(url_encode "$path")"
+                else
+                    is_url="$is_protocol://$(url_encode "$is_info_uuid")@$(url_addr "$host"):$is_tmp_info_port?encryption=none&security=tls&type=$net&host=$(url_encode "$host")&path=$(url_encode "$path")"
+                fi
+                [[ $net == 'quic' ]] && is_url+="&alpn=h3&sni=$(url_encode "$host")"
+                [[ $net == 'quic' && ! $is_trusted_cert ]] && is_url+="&allowInsecure=1"
+                is_url+="#AiMi-$net-$host"
             }
             [[ $is_caddy ]] && is_can_change+=(11)
             is_info_str=("$is_protocol" "$is_addr" "$is_tmp_info_port" "$is_info_uuid" "$net" "$host" "$path" 'tls')
@@ -2049,7 +2232,7 @@ info_transport() {
                 is_quic_add=",tls:\"tls\",alpn:\"h3\""
             }
             if [[ $is_protocol == 'vmess' ]]; then
-                is_vmess_url=$(jq -cn --arg ps "AiMi-${is_info_net}-$is_addr" --arg add "$is_addr" --arg port "$port" --arg id "$uuid" --arg net "$is_info_net" --arg type "$is_type" '{v:2,ps:$ps,add:$add,port:$port,id:$id,aid:"0",net:$net,type:$type} + (if $net == "quic" then {tls:"tls",alpn:"h3"} else {} end)')
+                is_vmess_url=$(jq -cn --arg ps "AiMi-${is_info_net}-$is_addr" --arg add "$is_addr" --arg port "$port" --arg id "$uuid" --arg net "$is_info_net" --arg type "$is_type" '{v:"2",ps:$ps,add:$add,port:$port,id:$id,aid:"0",net:$net,type:$type} + (if $net == "quic" then {tls:"tls",alpn:"h3"} else {} end)')
                 is_url=vmess://$(printf %s "$is_vmess_url" | base64 -w 0)
             else
                 # 无 host 的非 VMess (如 VLESS-WS) 不能套 VMess 链接, 按自身协议拼
@@ -2063,7 +2246,12 @@ info_transport() {
 info_ss() {
         is_can_change=(0 1 4 6)
         is_info_show=(0 1 2 10 11)
-        is_url="ss://$(printf %s "${ss_method}:${ss_password}" | base64 -w 0 | tr '+/' '-_' | tr -d '=')@$(url_addr "$is_addr"):${port}#AiMi-$net-${is_addr}"
+        if [[ $ss_method == 2022-* ]]; then
+            # SIP002: 2022 方法 userinfo 不许 Base64, 明文 percent-encode
+            is_url="ss://$(url_encode "$ss_method"):$(url_encode "$ss_password")@$(url_addr "$is_addr"):${port}#AiMi-$net-${is_addr}"
+        else
+            is_url="ss://$(printf %s "${ss_method}:${ss_password}" | base64 -w 0 | tr '+/' '-_' | tr -d '=')@$(url_addr "$is_addr"):${port}#AiMi-$net-${is_addr}"
+        fi
         is_info_str=("$is_protocol" "$is_addr" "$port" "$ss_password" "$ss_method")
 }
 info_trojan() {
@@ -2082,12 +2270,18 @@ info_hy() {
         is_insecure=1
         is_can_change=(0 1 4)
         is_info_show=(0 1 2 10 8 9 20)
-        is_url="$is_protocol://$(url_encode "$password")@$(url_addr "$is_addr"):$port?alpn=h3&insecure=1#AiMi-$net-$is_addr"
+        # 官方 URI: hysteria2://auth@host:port/?sni=..&insecure=1 (无 alpn 参数)
+        is_url="$is_protocol://$(url_encode "$password")@$(url_addr "$is_addr"):$port/"
+        is_hy_query=
+        [[ $is_addr =~ [A-Za-z] && $is_addr != *:* ]] && is_hy_query="sni=$(url_encode "$is_addr")"
+        [[ ! $is_trusted_cert ]] && is_hy_query="${is_hy_query:+$is_hy_query&}insecure=1"
+        [[ $is_hy_query ]] && is_url+="?$is_hy_query"
+        is_url+="#AiMi-$net-$is_addr"
+        unset is_hy_query
         is_info_str=("$is_protocol" "$is_addr" "$port" "$password" tls h3 true)
         [[ $is_trusted_cert ]] && {
             unset is_insecure
             array_del_pair is_info_show is_info_str 20
-            is_url=${is_url/&insecure=1/}
         }
 }
 info_tuic() {
@@ -2137,12 +2331,12 @@ info_anytls() {
         is_insecure=1
         is_can_change=(0 1 4)
         is_info_show=(0 1 2 10 4 8 20)
-        is_url="$is_protocol://$(url_encode "$password")@$(url_addr "$is_addr"):$port?type=tcp&security=tls&allowInsecure=1#AiMi-$net-$is_addr"
+        is_url="$is_protocol://$(url_encode "$password")@$(url_addr "$is_addr"):$port?sni=$(url_encode "$is_addr")&insecure=1#AiMi-$net-$is_addr"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$password" tcp tls true)
         [[ $is_trusted_cert ]] && {
             unset is_insecure
             array_del_pair is_info_show is_info_str 20
-            is_url=${is_url/&allowInsecure=1/}
+            is_url=${is_url/&insecure=1/}
         }
 }
 info_mixed() {
@@ -2158,9 +2352,16 @@ info_snell() {
         is_no_url_tips="Snell 没有标准分享链接, 请在客户端手动填写: 地址/端口/PSK/版本."
 }
 info_shadowtls() {
-        is_can_change=(0 1 4)
-        is_info_show=(0 1 2 22 6 10)
-        is_info_str=("$is_protocol" "$is_addr" "$port" "$is_ver" "$is_handshake" "$password")
+        if [[ $is_ver == 1 ]]; then
+            # v1 无密码, 不展示随机生成的假密码, 也不提供改密码
+            is_can_change=(0 1)
+            is_info_show=(0 1 2 22 6)
+            is_info_str=("$is_protocol" "$is_addr" "$port" "$is_ver" "$is_handshake")
+        else
+            is_can_change=(0 1 4)
+            is_info_show=(0 1 2 22 6 10)
+            is_info_str=("$is_protocol" "$is_addr" "$port" "$is_ver" "$is_handshake" "$password")
+        fi
         if [[ $is_stls_inner_method && $is_stls_inner_password ]]; then
             is_no_url_tips="ShadowTLS 内层 Shadowsocks: 加密方式 $is_stls_inner_method, 密码 $is_stls_inner_password (客户端用 Shadowsocks 出站 detour 到 ShadowTLS 出站, 或用 $is_sh_name client 命令生成客户端配置)."
         elif [[ $is_stls_detour ]]; then
@@ -2356,7 +2557,25 @@ update() {
         msg "更新成功, 当前 $is_show_name 版本: $(_green $is_actual_ver)（下次运行生效）\n"
     else
         is_run_fail=
-        manage restart $is_update_name
+        if [[ $is_update_name == 'core' ]]; then
+            # 新核心可能已移除旧 DNS 格式: 重启前先迁移 config.json, 迁不了就不重启旧进程
+            refresh_core_version
+            if [[ $is_new_dns && -f $is_config_json ]] && jq -e . "$is_config_json" >/dev/null 2>&1; then
+                is_migrated_json=$(migrate_legacy_dns_json "$(cat "$is_config_json")")
+                if [[ $? != 0 || ! $is_migrated_json ]]; then
+                    warn "旧格式 DNS 无法自动迁移, 已跳过重启, 请手动改 $is_config_json 后再重启."
+                    is_run_fail=core
+                elif [[ $(jq -c . <<<"$is_migrated_json") != $(jq -c . "$is_config_json") ]]; then
+                    if write_json_file "$is_config_json" "$is_migrated_json"; then
+                        msg "已把旧格式 DNS 迁移到新格式."
+                    else
+                        warn "DNS 迁移写入失败, 已跳过重启, 原配置未改动."
+                        is_run_fail=core
+                    fi
+                fi
+            fi
+        fi
+        [[ ! $is_run_fail ]] && manage restart $is_update_name
         # 取实际装上的版本（不是目标版本号）
         if [[ $is_update_name == 'core' ]]; then
             is_actual_ver=v$($is_core_bin version 2>/dev/null | head -n1 | egrep -o '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -n1)
@@ -2461,7 +2680,10 @@ main() {
     relay)
         add_relay "${@:2}"
         ;;
-    bin | pbk | check | completion | format | generate | geoip | geosite | merge | rule-set | run | tools)
+    geoip | geosite)
+        err "sing-box 新版已移除 $1 命令, 请改用 rule-set (或 $is_sh_name bin $1 查看核心实际支持情况)."
+        ;;
+    bin | pbk | check | completion | format | generate | merge | rule-set | run | tools)
         is_run_command=$1
         if [[ $1 == 'bin' ]]; then
             "$is_core_bin" "${@:2}"
