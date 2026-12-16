@@ -1009,7 +1009,7 @@ add() {
         }
     fi
     if [[ $is_use_tls ]]; then
-        if [[ ! $is_no_auto_tls && ! $is_caddy && ! $is_gen && ! $is_dont_test_host ]]; then
+        if [[ ! $is_no_auto_tls && ! $is_caddy && ! $is_gen ]]; then
             [[ $(is_test port_used 80) || $(is_test port_used 443) ]] && {
                 get_port
                 is_http_port=$tmp_port
@@ -1726,7 +1726,7 @@ get_protocol() {
         json_str="$is_users,$is_json_add"
 }
 get_host_test() {
-        [[ $is_no_auto_tls || $is_gen || $is_dont_test_host ]] && return
+        [[ $is_no_auto_tls || $is_gen ]] && return
         get_ip
         get ping
         if [[ ! $(grep -F "$ip" <<<$is_host_dns) ]]; then
@@ -2350,9 +2350,6 @@ main() {
     ip)
         get_ip
         msg $ip
-        ;;
-    in | import)
-        load import.sh
         ;;
     log)
         get $@

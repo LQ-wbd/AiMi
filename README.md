@@ -49,7 +49,7 @@ AiMi 围绕 sing-box 核心提供完整的节点管理能力，支持 25 种协�
 | ShadowTLS | ShadowTLS 协议（版本 1/2/3，需内层协议） |
 | Naive | Naive 协议（必须用受信任证书） |
 
-除此之外还支持：中转节点、TLS 节点自动配 [Caddy](https://caddyserver.com/) 反代并申请受信任证书、DNS 设置、从 xray / v2ray 脚本导入旧配置、核心 / 脚本 / Caddy 更新、日志查看、BBR 优化。
+除此之外还支持：中转节点、TLS 节点自动配 [Caddy](https://caddyserver.com/) 反代并申请受信任证书、DNS 设置、核心 / 脚本 / Caddy 更新、日志查看、BBR 优化。
 
 ## 2. 安装
 
@@ -395,20 +395,6 @@ AiMi fix-config.json
 ```
 
 重新生成 `/etc/sing-box/config.json`（日志、DNS、NTP、出站），并重启 sing-box。主配置被改坏时用。
-
-**`import` —— 导入 xray / v2ray 脚本配置**
-
-```bash
-AiMi import
-```
-
-扫描 `/etc/xray/conf` 与 `/etc/v2ray/conf` 下的 `.json` 配置，逐个文件、逐个 inbound 导入并重建为 sing-box 节点：
-
-- 只认 xray / v2ray 脚本生成的配置目录，两个都没装会报错。
-- 文件名含 kcp / grpc / dynamic / quic 的会被跳过，结束时汇总提示跳过了哪些。
-- 一个文件多个 inbound 会全部导入。
-- 全部导入成功才删除源文件；部分失败或失败会保留源文件并提示。
-- 导入时会先停掉 xray / v2ray 服务，导入后重启 sing-box，涉及 TLS 的还会重启 Caddy，xray / v2ray 也会重新启动。
 
 ### 4.5 管理
 
