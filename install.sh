@@ -161,7 +161,7 @@ download() {
     [[ $link ]] && {
         msg warn "下载 ${name} > ${link}"
         if _wget -t 3 --show-progress -c "$link" -O "$tmpfile"; then
-            mv -f "$tmpfile" "$is_ok"
+            mv -f "$tmpfile" "$is_ok" || msg err "保存下载文件失败: $is_ok"
         else
             msg err "下载 ${name} 失败: ${link}"
         fi
@@ -295,9 +295,9 @@ main() {
     fi
     [[ $is_core_ver ]] && msg warn "${is_core_name} 版本: ${yellow}$is_core_ver${none}"
     [[ $proxy ]] && msg warn "使用代理: ${yellow}$proxy${none}"
-    mkdir -p "$tmpdir"
+    mkdir -p "$tmpdir" || err "创建临时目录失败."
     [[ $is_core_file ]] && {
-        cp -f "$is_core_file" "$is_core_ok"
+        cp -f "$is_core_file" "$is_core_ok" || err "复制核心文件失败: $is_core_file"
         msg warn "${yellow}${is_core_name} 文件使用 > $is_core_file${none}"
     }
     [[ $local_install ]] && {
@@ -320,7 +320,7 @@ main() {
     wait
     check_status
     if [[ $is_core_file ]]; then
-        mkdir -p "$tmpdir/testzip"
+        mkdir -p "$tmpdir/testzip" || { msg err "创建临时目录失败."; exit_and_del_tmpdir; }
         tar zxf "$is_core_ok" --strip-components 1 -C "$tmpdir/testzip" &>/dev/null || {
             msg err "${is_core_name} 文件无法通过测试."
             exit_and_del_tmpdir
@@ -356,34 +356,38 @@ main() {
     local link
     for link in "$is_sh_bin" "${is_sh_bin/$is_sh_name/万物}"; do
         if [[ -e "$link" || -L "$link" ]] && [[ $(readlink "$link" 2>/dev/null) != "$is_sh_dir/$is_sh_name.sh" ]]; then
-            cp -a "$link" "$link.bak" || {
+            link_bak=$link.bak
+            [[ -e "$link_bak" ]] && link_bak="$link.bak.$(date +%Y%m%d%H%M%S)"
+            cp -a "$link" "$link_bak" || {
                 msg err "备份已有命令 $link 失败, 已中止安装."
                 exit_and_del_tmpdir
             }
-            msg warn "已有命令 $link 已备份为 $link.bak"
+            msg warn "已有命令 $link 已备份为 $link_bak"
         fi
     done
     if [[ $jq_not_found && -e /usr/bin/jq ]]; then
-        cp -a /usr/bin/jq /usr/bin/jq.bak || {
+        jq_bak=/usr/bin/jq.bak
+        [[ -e "$jq_bak" ]] && jq_bak="/usr/bin/jq.bak.$(date +%Y%m%d%H%M%S)"
+        cp -a /usr/bin/jq "$jq_bak" || {
             msg err "备份已有 /usr/bin/jq 失败, 已中止安装."
             exit_and_del_tmpdir
         }
-        msg warn "已有 /usr/bin/jq 已备份为 /usr/bin/jq.bak"
+        msg warn "已有 /usr/bin/jq 已备份为 $jq_bak"
     fi
-    mkdir -p "$is_sh_dir"
-    chmod 755 "$is_core_dir" "$is_sh_dir"
+    mkdir -p "$is_sh_dir" || { msg err "创建脚本目录失败."; exit_and_del_tmpdir; }
+    chmod 755 "$is_core_dir" "$is_sh_dir" || { msg err "设置目录权限失败."; exit_and_del_tmpdir; }
     if [[ $local_install ]]; then
-        cp -rf "$PWD"/* "$is_sh_dir"/
+        cp -rf "$PWD"/* "$is_sh_dir"/ || { msg err "复制本地脚本失败."; exit_and_del_tmpdir; }
     else
         tar zxf "$is_sh_ok" -C "$is_sh_dir" || {
             msg err "解压 ${is_sh_name} 脚本失败."
             exit_and_del_tmpdir
         }
     fi
-    mkdir -p "$is_core_dir/bin"
-    chmod 755 "$is_core_dir/bin"
+    mkdir -p "$is_core_dir/bin" || { msg err "创建核心目录失败."; exit_and_del_tmpdir; }
+    chmod 755 "$is_core_dir/bin" || { msg err "设置目录权限失败."; exit_and_del_tmpdir; }
     if [[ $is_core_file ]]; then
-        cp -rf "$tmpdir"/testzip/* "$is_core_dir/bin"/
+        cp -rf "$tmpdir"/testzip/* "$is_core_dir/bin"/ || { msg err "复制核心文件失败."; exit_and_del_tmpdir; }
     else
         tar zxf "$is_core_ok" --strip-components 1 -C "$is_core_dir/bin" || {
             msg err "解压 ${is_core_name} 失败."
@@ -391,13 +395,15 @@ main() {
         }
     fi
     grep -qxF "alias AiMi=$is_sh_bin" /root/.bashrc 2>/dev/null || echo "alias AiMi=$is_sh_bin" >>/root/.bashrc
-    ln -sf "$is_sh_dir/$is_sh_name.sh" "$is_sh_bin"
-    ln -sf "$is_sh_dir/$is_sh_name.sh" "${is_sh_bin/$is_sh_name/万物}"
-    [[ $jq_not_found ]] && mv -f "$is_jq_ok" /usr/bin/jq
-    chmod 755 "$is_core_bin" "$is_sh_dir/$is_sh_name.sh"
-    [[ -f /usr/bin/jq ]] && chmod 755 /usr/bin/jq
-    mkdir -p "$is_log_dir"
-    chmod 700 "$is_log_dir"
+    ln -sf "$is_sh_dir/$is_sh_name.sh" "$is_sh_bin" || { msg err "创建命令链接失败."; exit_and_del_tmpdir; }
+    ln -sf "$is_sh_dir/$is_sh_name.sh" "${is_sh_bin/$is_sh_name/万物}" || { msg err "创建命令链接失败."; exit_and_del_tmpdir; }
+    if [[ $jq_not_found ]]; then
+        mv -f "$is_jq_ok" /usr/bin/jq || { msg err "安装 jq 失败."; exit_and_del_tmpdir; }
+    fi
+    chmod 755 "$is_core_bin" "$is_sh_dir/$is_sh_name.sh" || { msg err "设置文件权限失败."; exit_and_del_tmpdir; }
+    [[ -f /usr/bin/jq ]] && { chmod 755 /usr/bin/jq || { msg err "设置 jq 权限失败."; exit_and_del_tmpdir; }; }
+    mkdir -p "$is_log_dir" || { msg err "创建日志目录失败."; exit_and_del_tmpdir; }
+    chmod 700 "$is_log_dir" || { msg err "设置日志目录权限失败."; exit_and_del_tmpdir; }
     msg ok "生成配置文件..."
     load systemd.sh
     is_new_install=1
@@ -414,10 +420,11 @@ main() {
         load bbr.sh
         ( _try_enable_bbr ) || true
     fi
-    mkdir -p "$is_conf_dir"
-    chmod 700 "$is_conf_dir"
+    mkdir -p "$is_conf_dir" || { msg err "创建配置目录失败."; exit_and_del_tmpdir; }
+    chmod 700 "$is_conf_dir" || { msg err "设置配置目录权限失败."; exit_and_del_tmpdir; }
     load core.sh
-    add reality
+    add reality || { msg err "添加默认节点失败."; exit_and_del_tmpdir; }
+    ls "$is_conf_dir"/*.json >/dev/null 2>&1 || { msg err "默认节点配置未生成, 安装失败."; exit_and_del_tmpdir; }
     # 验证 sing-box 真跑起来了（add reality 后台重启，需等一会再查）
     is_install_ok=
     for i in 1 2 3 4 5; do

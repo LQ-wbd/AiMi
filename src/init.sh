@@ -85,12 +85,20 @@ ensure_tls_cert() {
     if [[ -f "$is_tls_cer" && -f "$is_tls_key" ]]; then
         if [[ $(type -P openssl) ]] && openssl x509 -in "$is_tls_cer" -noout -text 2>/dev/null | grep -qi 'ED25519'; then
             warn "检测到 Ed25519 自签证书, 重新生成 ECDSA 证书 (旧证书备份为 tls.cer.bak/tls.key.bak)."
-            cp -f "$is_tls_cer" "$is_tls_cer.bak" && chmod 644 "$is_tls_cer.bak"
-            cp -f "$is_tls_key" "$is_tls_key.bak" && chmod 600 "$is_tls_key.bak"
+            local bak_suffix=.bak
+            [[ -e "$is_tls_cer.bak" || -e "$is_tls_key.bak" ]] && bak_suffix=".bak.$(date +%Y%m%d%H%M%S)"
+            cp -f "$is_tls_cer" "$is_tls_cer$bak_suffix" && chmod 644 "$is_tls_cer$bak_suffix" || return 1
+            cp -f "$is_tls_key" "$is_tls_key$bak_suffix" && chmod 600 "$is_tls_key$bak_suffix" || return 1
             rm -f "$is_tls_cer" "$is_tls_key"
         else
             return 0
         fi
+    fi
+    # 只剩一个文件时覆盖前先备份现存的那个, 不静默冲掉
+    if [[ -f "$is_tls_cer" && ! -f "$is_tls_key" ]]; then
+        cp -f "$is_tls_cer" "$is_tls_cer.bak.$(date +%Y%m%d%H%M%S)" || return 1
+    elif [[ -f "$is_tls_key" && ! -f "$is_tls_cer" ]]; then
+        cp -f "$is_tls_key" "$is_tls_key.bak.$(date +%Y%m%d%H%M%S)" || return 1
     fi
     [[ -x "$is_core_bin" ]] || return 1
     local tls_tmp tls_key_tmp tls_cer_tmp
@@ -107,14 +115,19 @@ ensure_tls_cert() {
         warn "生成自签证书失败."
         return 1
     fi
-    chmod 600 "$tls_key_tmp"
-    chmod 644 "$tls_cer_tmp"
-    mv -f "$tls_key_tmp" "$is_tls_key" && mv -f "$tls_cer_tmp" "$is_tls_cer"
+    chmod 600 "$tls_key_tmp" || { rm -f "$tls_key_tmp" "$tls_cer_tmp"; return 1; }
+    chmod 644 "$tls_cer_tmp" || { rm -f "$tls_key_tmp" "$tls_cer_tmp"; return 1; }
+    mv -f "$tls_key_tmp" "$is_tls_key" || { rm -f "$tls_key_tmp" "$tls_cer_tmp"; return 1; }
+    mv -f "$tls_cer_tmp" "$is_tls_cer" || return 1
 }
 # 只读/查询类命令不生成证书; 只有会新建或改动节点、启动服务的命令才生成
 case "$is_cmd" in
 main | a | add | no-auto-tls | relay | c | config | change | fix | fix-all | start | r | restart | t | test | fix-config.json)
-    ensure_tls_cert
+    ensure_tls_cert || err "生成自签证书失败, 请检查 $is_core_bin 是否可用."
+    ;;
+u | up | update | U | update.sh)
+    # 更新时也检测替换 Ed25519 旧证书; 核心还没装时生成不了不拦更新本身
+    ensure_tls_cert || warn "自签证书检测/生成失败, 更新继续, 之后添加 TLS 节点时会再生成."
     ;;
 esac
 if [[ -f "$is_caddy_bin" && -d "$is_caddy_dir" && $is_caddy_service ]]; then

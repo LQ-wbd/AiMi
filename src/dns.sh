@@ -137,12 +137,27 @@ is_dns_addr_valid() {
         [[ $host =~ ^:[^:] || $host =~ [^:]:$ ]] && return 1
         [[ ${host//::/} != "${host/::/}" ]] && return 1
         [[ $host =~ ^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$ ]] && return 0
+        # IPv4 嵌入式 IPv6，如 ::ffff:1.2.3.4 / 64:ff9b::1.2.3.4
+        if [[ $host =~ ^([0-9a-fA-F]{0,4}:){1,6}([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            local IFS=.
+            local -a v4_octets=(${host##*:})
+            local v4_octet
+            for v4_octet in "${v4_octets[@]}"; do
+                ((10#$v4_octet <= 255)) || return 1
+            done
+            return 0
+        fi
         return 1
     fi
     [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]] && return 0
     return 1
 }
 dns_set() {
+    # 多余参数不静默忽略 (如 dns set 1.1.1.1 8.8.8.8 应写成逗号分隔)
+    if [[ $# -gt 2 || ( $# -eq 2 && ${1,,} != 'set' ) ]]; then
+        err "无法识别 DNS 参数: $*"
+        return 1
+    fi
     if [[ $1 ]]; then
         case ${1,,} in
         11 | 1111)

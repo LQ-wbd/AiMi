@@ -3,7 +3,7 @@ install_service() {
         echo "安装服务需要 ROOT 用户." >&2
         return 1
     fi
-    local unit_file tmp_unit
+    local unit_file tmp_unit unit_bak=
     case "$1" in
     "$is_core")
         unit_file=/lib/systemd/system/$is_core.service
@@ -65,17 +65,28 @@ WantedBy=multi-user.target
 EOF
         ;;
     esac
-    chmod 644 "$tmp_unit"
+    [[ -s "$tmp_unit" ]] || { rm -f "$tmp_unit"; return 1; }
+    chmod 644 "$tmp_unit" || { rm -f "$tmp_unit"; return 1; }
     if [[ -f "$unit_file" ]] && cmp -s "$tmp_unit" "$unit_file"; then
         # 内容没变就不覆盖, 也不留备份
         rm -f "$tmp_unit"
     else
         if [[ -f "$unit_file" ]]; then
-            cp -a "$unit_file" "$unit_file.bak" || { rm -f "$tmp_unit"; return 1; }
-            warn "已有 $unit_file 已备份为 $unit_file.bak"
+            unit_bak=$unit_file.bak
+            [[ -e "$unit_bak" ]] && unit_bak="$unit_file.bak.$(date +%Y%m%d%H%M%S)"
+            cp -a "$unit_file" "$unit_bak" || { rm -f "$tmp_unit"; return 1; }
+            warn "已有 $unit_file 已备份为 $unit_bak"
         fi
         mv -f "$tmp_unit" "$unit_file" || { rm -f "$tmp_unit"; return 1; }
     fi
-    systemctl daemon-reload || return 1
-    systemctl enable "$1" || return 1
+    if ! systemctl daemon-reload || ! systemctl enable "$1"; then
+        # 新 unit 已换入但生效失败: 有旧备份就恢复, 没有就删新 unit, 不留坏 unit
+        if [[ $unit_bak && -f "$unit_bak" ]]; then
+            cp -a "$unit_bak" "$unit_file"
+        elif [[ ! $unit_bak ]]; then
+            rm -f "$unit_file"
+        fi
+        systemctl daemon-reload
+        return 1
+    fi
 }

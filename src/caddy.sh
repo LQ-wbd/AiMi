@@ -73,6 +73,24 @@ caddy_config() {
             err "域名格式不正确: $is_cert_domain"
             return 1
         }
+        is_caddy_site_file=$is_caddy_conf/${is_cert_domain}.conf
+        # 该域名已有站点 (TLS 节点的反代或旧伪装站) 时绝不覆盖成伪装站:
+        # 站点还在, 调用方随后重启 Caddy 即可触发证书申请/续期.
+        if [[ -f "$is_caddy_site_file" ]] && { grep -qiF "${is_cert_domain}:" "$is_caddy_site_file" || grep -qiF "${is_cert_domain} {" "$is_caddy_site_file"; }; then
+            # 节点站点 import 了 .add, 缺了 Caddy 起不来、证书也续不了, 补占位
+            if grep -qF "import ${is_caddy_site_file}.add" "$is_caddy_site_file" && [[ ! -f "${is_caddy_site_file}.add" ]]; then
+                echo "#" >"${is_caddy_site_file}.add" || {
+                    err "无法创建 Caddy 站点附加配置: ${is_caddy_site_file}.add"
+                    return 1
+                }
+            fi
+            return 0
+        fi
+        # 文件非空却认不出是该域名的站点 (可能是手写配置), 不覆盖, 报错让人确认
+        if [[ -s "$is_caddy_site_file" ]] && grep -q '[^[:space:]#]' "$is_caddy_site_file"; then
+            err "已有 Caddy 站点配置且无法确认属于 $is_cert_domain, 未覆盖: $is_caddy_site_file"
+            return 1
+        fi
         caddy_is_port "$is_https_port" || {
             err "端口不正确: https=$is_https_port"
             return 1

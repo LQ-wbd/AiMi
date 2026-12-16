@@ -66,15 +66,15 @@ download() {
         link="${is_gh_url}/${is_core_repo}/releases/download/${latest_ver}/${is_core}-${latest_ver:1}-linux-${is_arch}.tar.gz"
         download_file
         # 先解压到暂存目录, 成功后才整体换入, 不原地覆盖运行中的核心
-        mkdir -p "$tmpdir/new-bin"
+        mkdir -p "$tmpdir/new-bin" || err "创建暂存目录失败, 原版本未改动."
         tar zxf "$tmpfile" --strip-components 1 -C "$tmpdir/new-bin" || err "解压 ${name} 失败, 原版本未改动."
         # 自签证书不在核心包里, 换入前从旧目录带过去
         [[ -f "$is_core_dir/bin/tls.cer" ]] && { cp -a "$is_core_dir/bin/tls.cer" "$tmpdir/new-bin/tls.cer" || err "备份自签证书失败, 原版本未改动."; }
         [[ -f "$is_core_dir/bin/tls.key" ]] && { cp -a "$is_core_dir/bin/tls.key" "$tmpdir/new-bin/tls.key" || err "备份自签私钥失败, 原版本未改动."; }
-        [[ -f "$tmpdir/new-bin/tls.cer" ]] && chmod 644 "$tmpdir/new-bin/tls.cer"
-        [[ -f "$tmpdir/new-bin/tls.key" ]] && chmod 600 "$tmpdir/new-bin/tls.key"
+        [[ -f "$tmpdir/new-bin/tls.cer" ]] && { chmod 644 "$tmpdir/new-bin/tls.cer" || err "设置证书权限失败, 原版本未改动."; }
+        [[ -f "$tmpdir/new-bin/tls.key" ]] && { chmod 600 "$tmpdir/new-bin/tls.key" || err "设置私钥权限失败, 原版本未改动."; }
         chmod 755 "$tmpdir/new-bin" "$tmpdir/new-bin/$is_core" || err "解压 ${name} 失败, 原版本未改动."
-        mkdir -p "$is_core_dir"
+        mkdir -p "$is_core_dir" || err "创建 $is_core_dir 失败."
         if ! _swap_dir "$tmpdir/new-bin" "$is_core_dir/bin" "$tmpdir/old-bin"; then
             if [[ -d "$tmpdir/old-bin" ]]; then
                 trap - EXIT INT TERM
@@ -89,10 +89,10 @@ download() {
         link="${is_gh_url}/${is_sh_repo}/releases/download/${latest_ver}/code.tar.gz"
         download_file
         # 同样先解压到暂存目录再整体换入, 不覆盖正在运行的脚本文件
-        mkdir -p "$tmpdir/new-sh"
+        mkdir -p "$tmpdir/new-sh" || err "创建暂存目录失败, 原版本未改动."
         tar zxf "$tmpfile" -C "$tmpdir/new-sh" || err "解压 ${name} 失败, 原版本未改动."
         chmod 755 "$tmpdir/new-sh" "$tmpdir/new-sh/$is_sh_name.sh" || err "解压 ${name} 失败, 原版本未改动."
-        mkdir -p "$is_core_dir"
+        mkdir -p "$is_core_dir" || err "创建 $is_core_dir 失败."
         if ! _swap_dir "$tmpdir/new-sh" "$is_sh_dir" "$tmpdir/old-sh"; then
             if [[ -d "$tmpdir/old-sh" ]]; then
                 trap - EXIT INT TERM
@@ -101,7 +101,7 @@ download() {
             err "更新 ${name} 失败, 已回滚到原版本."
         fi
         if [[ -L "$is_sh_bin" || ! -e "$is_sh_bin" ]]; then
-            ln -sf "$is_sh_dir/$is_sh_name.sh" "$is_sh_bin"
+            ln -sf "$is_sh_dir/$is_sh_name.sh" "$is_sh_bin" || warn "创建命令链接 $is_sh_bin 失败, 请手动确认."
         else
             warn "$is_sh_bin 已存在且不是软链接, 未覆盖, 请手动确认."
         fi
@@ -111,11 +111,13 @@ download() {
         tmpfile=$tmpdir/caddy.tar.gz
         link="${is_gh_url}/${is_caddy_repo}/releases/download/${latest_ver}/caddy_${latest_ver:1}_linux_${is_arch}.tar.gz"
         download_file
-        mkdir -p "$tmpdir/new-caddy"
+        mkdir -p "$tmpdir/new-caddy" || err "创建暂存目录失败, 原版本未改动."
         tar zxf "$tmpfile" -C "$tmpdir/new-caddy" || err "解压 ${name} 失败, 原版本未改动."
         chmod 755 "$tmpdir/new-caddy/caddy" || err "解压 ${name} 失败, 原版本未改动."
-        # 旧二进制先备份到临时目录; 新文件经同目录临时文件改名换入, 失败时旧文件不受影响
-        [[ -f "$is_caddy_bin" ]] && cp -a "$is_caddy_bin" "$tmpdir/caddy-old"
+        # 旧二进制先备份; 新文件经同目录临时文件改名换入, 失败时旧文件不受影响
+        if [[ -f "$is_caddy_bin" ]]; then
+            cp -a "$is_caddy_bin" "$tmpdir/caddy-old" || err "备份旧 ${name} 失败, 原版本未改动."
+        fi
         local tmpbin
         tmpbin=$(mktemp "$(dirname "$is_caddy_bin")/.caddy.XXXXXX") || err "安装 ${name} 失败: 无法创建临时文件, 原版本未改动."
         if ! cp -f "$tmpdir/new-caddy/caddy" "$tmpbin" || ! chmod 755 "$tmpbin" || ! mv -f "$tmpbin" "$is_caddy_bin"; then

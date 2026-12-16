@@ -19,21 +19,23 @@ _open_bbr() {
 		_red "启用 BBR 优化失败: 运行时未完全生效 (tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null), default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)), 未写入持久配置."
 		return 1
 	fi
+	# 持久配置写 /etc/sysctl.d/99-zz-aimi-bbr.conf (排序在 99-sysctl.conf 之后,
+	# 不会被 sysctl.d 其他文件覆盖); 同时清掉 /etc/sysctl.conf 里的同名行避免冲突
 	if [[ -f /etc/sysctl.conf ]]; then
-		sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf || {
-			_red "BBR 已运行时生效, 但写入 /etc/sysctl.conf 失败, 重启后会失效."
-			return 1
-		}
-		sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf || {
-			_red "BBR 已运行时生效, 但写入 /etc/sysctl.conf 失败, 重启后会失效."
+		sed -i '/net.ipv4.tcp_congestion_control/d; /net.core.default_qdisc/d' /etc/sysctl.conf || {
+			_red "BBR 已运行时生效, 但清理 /etc/sysctl.conf 失败, 重启后可能失效."
 			return 1
 		}
 	fi
+	mkdir -p /etc/sysctl.d || {
+		_red "BBR 已运行时生效, 但创建 /etc/sysctl.d 失败, 重启后会失效."
+		return 1
+	}
 	{
 		echo "net.ipv4.tcp_congestion_control = bbr"
 		echo "net.core.default_qdisc = fq"
-	} >>/etc/sysctl.conf || {
-		_red "BBR 已运行时生效, 但写入 /etc/sysctl.conf 失败, 重启后会失效."
+	} >/etc/sysctl.d/99-zz-aimi-bbr.conf || {
+		_red "BBR 已运行时生效, 但写入 /etc/sysctl.d/99-zz-aimi-bbr.conf 失败, 重启后会失效."
 		return 1
 	}
 	# 写完再验证一次运行时状态，确认配置与生效一致才报成功
