@@ -148,6 +148,10 @@ msg() {
 url_encode() {
     jq -rn --arg v "$1" '$v|@uri'
 }
+# 分享链接的不编码版: 把编码版里的 %XX 还原成原字符. 编码版中 % 只来自 url_encode, 可直接还原.
+url_decode() {
+    printf '%b' "${1//%/\\x}"
+}
 is_valid_host() {
     [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
 }
@@ -155,7 +159,7 @@ is_valid_host() {
 # is_tls_key/is_tls_cer/is_http_port/is_https_port 是环境默认值, 恢复成 init 读到的实际值.
 # 模式标志 (is_gen/is_no_auto_tls/is_main_start/is_no_restart/is_new_install) 不动.
 reset_node_state() {
-    unset json_str net is_protocol is_users is_json_add is_tls_json is_path_host_json is_servername is_private_key is_public_key port uuid password ss_password ss_method path host door_addr door_port is_socks_user is_socks_pass is_ver is_psk is_handshake is_reality net_type is_cert_domain username is_json_str is_add_out is_new_json is_listen_val is_tmp_https_port is_up_var_set old_host is_use_tls is_install_caddy is_config_name is_config_file is_no_del_msg is_tcp_http is_no_url_tips is_naive_tips is_quic_add is_url is_insecure is_trusted_cert is_can_change is_info_show is_info_str is_color is_flow is_net_type is_type is_info_uuid is_info_net is_tmp_info_port is_vmess_url is_client is_client_type is_client_id_json is_stream is_stls_detour is_stls_inner_port is_stls_inner_method is_stls_inner_password is_tls_key_json is_tls_cer_json is_addr is_host_dns is_new_protocol is_auto is_set_new_protocol is_change_id is_old_net is_err_tips is_add_opts is_lower is_tmp_use_type is_change is_dont_show_info relay_net relay_protocol relay_password relay_method relay_port relay_server relay_server_port relay_server_password is_relay_file is_relay_on_node is_relay_inbound is_relay_outbound is_relay_out_tag is_run_fail is_use_port is_use_uuid is_use_host is_use_path is_use_pass is_use_method is_use_door_addr is_use_door_port is_use_socks_user is_use_socks_pass is_use_servername is_use_snell_ver is_use_stls_ver is_use_handshake is_use_domain
+    unset json_str net is_protocol is_users is_json_add is_tls_json is_path_host_json is_servername is_private_key is_public_key port uuid password ss_password ss_method path host door_addr door_port is_socks_user is_socks_pass is_ver is_psk is_handshake is_reality net_type is_cert_domain username is_json_str is_add_out is_new_json is_listen_val is_tmp_https_port is_up_var_set old_host is_use_tls is_install_caddy is_config_name is_config_file is_no_del_msg is_tcp_http is_no_url_tips is_naive_tips is_quic_add is_url is_url_raw is_insecure is_trusted_cert is_can_change is_info_show is_info_str is_color is_flow is_net_type is_type is_info_uuid is_info_net is_tmp_info_port is_vmess_url is_client is_client_type is_client_id_json is_stream is_stls_detour is_stls_inner_port is_stls_inner_method is_stls_inner_password is_tls_key_json is_tls_cer_json is_addr is_host_dns is_new_protocol is_auto is_set_new_protocol is_change_id is_old_net is_err_tips is_add_opts is_lower is_tmp_use_type is_change is_dont_show_info relay_net relay_protocol relay_password relay_method relay_port relay_server relay_server_port relay_server_password is_relay_file is_relay_on_node is_relay_inbound is_relay_outbound is_relay_out_tag is_run_fail is_use_port is_use_uuid is_use_host is_use_path is_use_pass is_use_method is_use_door_addr is_use_door_port is_use_socks_user is_use_socks_pass is_use_servername is_use_snell_ver is_use_stls_ver is_use_handshake is_use_domain
     is_tls_key=$is_default_tls_key
     is_tls_cer=$is_default_tls_cer
     is_http_port=$is_default_http_port
@@ -2177,7 +2181,7 @@ info_naive() {
 }
 info() {
     # 先清上一个节点的展示状态, 否则无 URL 的协议会显示上一个节点的链接
-    unset is_url is_insecure is_no_url_tips is_naive_tips is_quic_add is_tcp_http is_flow is_can_change is_info_show is_info_str is_vmess_url
+    unset is_url is_url_raw is_insecure is_no_url_tips is_naive_tips is_quic_add is_tcp_http is_flow is_can_change is_info_show is_info_str is_vmess_url
     # 带参数时强制加载该文件; 无参数时用刚添加节点的当前状态
     if [[ $1 || ! $is_protocol ]]; then
         get info "$1"
@@ -2226,6 +2230,7 @@ info() {
         info_naive
         ;;
     esac
+    [[ $is_url ]] && is_url_raw=$(url_decode "$is_url")
     [[ $is_dont_show_info || $is_gen || $is_dont_auto_exit || $is_fix_all ]] && return
     msg "-------------- $is_config_name -------------"
     for ((i = 0; i < ${#is_info_show[@]}; i++)); do
@@ -2260,7 +2265,10 @@ info() {
     fi
     if [[ $is_url ]]; then
         msg "------------- ${info_list[12]} -------------"
-        msg "\e[4;${is_color}m${is_url}\e[0m"
+        msg "分享链接（编码）："
+        printf '\e[4;%sm%s\e[0m\n' "$is_color" "$is_url"
+        msg "分享链接（不编码）："
+        printf '\e[4;%sm%s\e[0m\n' "$is_color" "$is_url_raw"
         [[ $is_insecure ]] && {
             warn "某些客户端如(V2rayN 等)导入URL需手动将: 跳过证书验证(allowInsecure) 设置为 true, 或打开: 允许不安全的连接"
         }
@@ -2292,7 +2300,10 @@ url_show() {
     info "$2"
     [[ ! $is_url ]] && err "($is_config_name) 无法生成 URL 链接."
     msg "\n------------- $is_config_name & URL 链接 -------------"
-    msg "\n\e[${is_color}m${is_url}\e[0m\n"
+    msg "\n分享链接（编码）："
+    printf '\e[%sm%s\e[0m\n' "$is_color" "$is_url"
+    msg "分享链接（不编码）："
+    printf '\e[%sm%s\e[0m\n\n' "$is_color" "$is_url_raw"
     footer_msg
 }
 update() {

@@ -274,7 +274,7 @@ AiMi info
 AiMi info VLESS-REALITY-443
 ```
 
-显示节点信息（协议、地址、端口、UUID、传输方式、密码等）和分享链接。不给名字时列出全部节点供选择。
+显示节点信息（协议、地址、端口、UUID、传输方式、密码等）和分享链接（编码和不编码两种都显示）。不给名字时列出全部节点供选择。
 
 **`client [name]` —— 生成 sing-box 客户端配置**
 
@@ -284,7 +284,7 @@ AiMi client VLESS-REALITY-443
 
 输出该节点的 sing-box 客户端出站 JSON。客户端版本需支持对应协议：Naive 需 >= 1.13.0，Snell 需 >= 1.14.0。不支持生成客户端配置的节点（如 ShadowTLS）会报错。
 
-**`url [name]` —— 只显示分享链接**
+**`url [name]` —— 只显示分享链接（编码和不编码两种）**
 
 ```bash
 AiMi url Trojan-443
