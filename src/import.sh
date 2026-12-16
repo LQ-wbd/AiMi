@@ -2,11 +2,17 @@ is_xray_sh=/etc/xray/sh/src/core.sh
 is_v2ray_sh=/etc/v2ray/sh/src/core.sh
 is_xray_conf=/etc/xray/conf
 is_v2ray_conf=/etc/v2ray/conf
+# 在子 shell 里跑 add: err 直接退出子 shell 并返回失败状态, 据此计数;
+# 父 shell 的状态不被 add 污染, is_dont_auto_exit 仍抑制重启/显示信息
+run_add() {
+    ( is_err_exit=1; add "$@" )
+}
 in_conf() {
     is_add_ok=
     is_not_in_conf=
     is_tips_msg=
     is_import_ok_count=0
+    is_import_https_port=$is_https_port
     local is_inbounds_count is_inbound_idx
     is_inbounds_count=$(jq -r '.inbounds | length' "$1")
     [[ $? != 0 || ! $is_inbounds_count || $is_inbounds_count -eq 0 ]] && warn "无法读取此文件: $1" && return
@@ -14,7 +20,8 @@ in_conf() {
     for ((is_inbound_idx = 0; is_inbound_idx < is_inbounds_count; is_inbound_idx++)); do
         is_conf_args=$(jq -r ".inbounds[$is_inbound_idx]|.protocol,.port,(.settings|(.clients[0]|.id,.password),.method,.password,.port,.address,(.accounts[0]|.user,.pass)),(.streamSettings|.network,.security,.tcpSettings.header.type,(.wsSettings|.path,.headers.Host),(.httpSettings|.path,.host[0]),(.realitySettings|.serverNames[0],.publicKey,.privateKey))" "$1")
         [[ $? != 0 ]] && warn "无法读取此文件: $1" && continue
-        unset "${is_up_var_set[@]}" path host tmp_tlsport is_tips_msg is_add_ok
+        unset "${is_up_var_set[@]}" path host tmp_tlsport is_tips_msg is_add_ok is_new_protocol json_str
+        is_https_port=$is_import_https_port
         i=0
         mapfile -t is_conf_values <<<"$is_conf_args"
         for v in "${is_conf_values[@]}"; do
@@ -32,7 +39,13 @@ in_conf() {
                 tmp_tlsport=$(egrep -o "$host:[1-9][0-9]?+" $is_caddy_conf/$host.conf | sed s/.*://)
             fi
             [[ $tmp_tlsport ]] && is_https_port=$tmp_tlsport
-            add $is_protocol-$net-tls && is_add_ok=1 && is_import_tls=1
+            if [[ ! $is_caddy ]]; then
+                # 没装 Caddy 时 TLS 节点会建成 127.0.0.1 环回监听, 外部连不上; 跳过并保留源文件
+                warn "未安装 Caddy, 跳过 TLS 节点导入 ($host), 源文件保留: $1"
+            elif run_add $is_protocol-$net-tls; then
+                is_add_ok=1
+                is_import_tls=1
+            fi
         else
             case $is_protocol in
             vmess | vless)
@@ -41,14 +54,14 @@ in_conf() {
                     is_tips_msg="新配置文件名: (VMess-HTTP-$port.json)"
                 }
                 [[ $is_reality == "reality" ]] && net=reality
-                add $net && is_add_ok=1
+                run_add $net && is_add_ok=1
                 ;;
             dokodemo-door)
-                add door && is_add_ok=1
+                run_add door && is_add_ok=1
                 is_tips_msg="新配置文件名: (Direct-$port.json)"
                 ;;
             *socks*)
-                add $is_protocol && is_add_ok=1
+                run_add $is_protocol && is_add_ok=1
                 ;;
             *)
                 is_not_in_conf=1
@@ -59,7 +72,12 @@ in_conf() {
         [[ $is_add_ok ]] && is_import_ok_count=$((is_import_ok_count + 1))
     done
     if [[ $is_import_ok_count -eq $is_inbounds_count && $is_import_ok_count -gt 0 ]]; then
-        msg "导入: $1 $is_tips_msg" && rm $1
+        # 全部导入成功且新配置通过 sing-box check 才删源文件
+        if [[ -x $is_core_bin ]] && ! $is_core_bin check -c "$is_config_json" -C "$is_conf_dir" &>/dev/null; then
+            warn "导入后配置未通过 sing-box check, 已保留源文件: $1"
+        else
+            msg "导入: $1 $is_tips_msg" && rm "$1"
+        fi
     elif [[ $is_import_ok_count -gt 0 ]]; then
         warn "部分导入失败，已保留源文件: $1"
     elif [[ ! $is_not_in_conf ]]; then

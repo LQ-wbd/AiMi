@@ -593,22 +593,27 @@ change() {
             if [[ $is_new_private_key == $is_new_public_key ]]; then
                 err "Private key 和 Public key 不能一样."
             fi
-            is_tmp_json=$is_conf_dir/$is_config_file-$uuid
-            cp -f $is_conf_dir/$is_config_file $is_tmp_json
-            sed -i s#$is_private_key #$is_new_private_key# $is_tmp_json
-            $is_core_bin check -c $is_tmp_json &>/dev/null
-            if [[ $? != 0 ]]; then
-                is_key_err=1
-                is_key_err_msg="Private key 无法通过测试."
+            # Reality 密钥是 32 字节 base64url (43 字符), 先验格式
+            [[ $is_new_private_key =~ ^[A-Za-z0-9_-]{43}=?$ ]] || err "Private key 格式不正确."
+            [[ $is_new_public_key =~ ^[A-Za-z0-9_-]{43}=?$ ]] || err "Public key 格式不正确."
+            # 把新密钥写进临时副本并校验改后的配置, 不过不落盘
+            [[ $(jq -r '.inbounds[0].tls.reality.private_key // empty' "$is_conf_dir/$is_config_file") ]] || err "原配置里找不到 Reality Private key, 原配置未改动."
+            is_tmp_json=$(mktemp)
+            if ! jq --arg priv "$is_new_private_key" --arg pubtag "public_key_$is_new_public_key" \
+                '.inbounds[0].tls.reality.private_key = $priv | .outbounds[1].tag = $pubtag' \
+                "$is_conf_dir/$is_config_file" >$is_tmp_json; then
+                rm -f $is_tmp_json
+                err "生成临时配置失败, 原配置未改动."
             fi
-            sed -i s#$is_public_key#$is_new_public_key# $is_tmp_json
-            $is_core_bin check -c $is_tmp_json &>/dev/null
-            if [[ $? != 0 ]]; then
-                is_key_err=1
-                is_key_err_msg+="Public key 无法通过测试."
+            if [[ $(jq -r '.inbounds[0].tls.reality.private_key // empty' $is_tmp_json) != "$is_new_private_key" ]]; then
+                rm -f $is_tmp_json
+                err "原配置里找不到 Reality Private key, 原配置未改动."
             fi
-            rm $is_tmp_json
-            [[ $is_key_err ]] && err $is_key_err_msg
+            if ! $is_core_bin check -c $is_tmp_json &>/dev/null; then
+                rm -f $is_tmp_json
+                err "新密钥无法通过测试, 原配置未改动."
+            fi
+            rm -f $is_tmp_json
             is_private_key=$is_new_private_key
             is_public_key=$is_new_public_key
             is_test_json=

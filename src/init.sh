@@ -32,7 +32,8 @@ is_err=$(_red_bg 错误!)
 is_warn=$(_red_bg 警告!)
 err() {
     echo -e "\n$is_err $@\n"
-    [[ $is_dont_auto_exit ]] && return
+    [[ $is_err_exit ]] && exit 1
+    [[ $is_dont_auto_exit ]] && return 1
     exit 1
 }
 warn() {
