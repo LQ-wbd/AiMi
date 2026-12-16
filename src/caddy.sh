@@ -17,7 +17,7 @@ import $is_caddy_conf/*.conf
 import $is_caddy_dir/sites/*.conf
 EOF
         ;;
-    *ws* | *httpupgrade* | httpupgrade)
+    *ws* | *httpupgrade*)
         cat >${is_caddy_site_file} <<<"
 ${host}:${is_https_port} {
     reverse_proxy ${path} 127.0.0.1:${port}
@@ -28,20 +28,6 @@ ${host}:${is_https_port} {
         cat >${is_caddy_site_file} <<<"
 ${host}:${is_https_port} {
     reverse_proxy ${path} h2c://127.0.0.1:${port}
-    import ${is_caddy_site_file}.add
-}"
-        ;;
-    *grpc*)
-        cat >${is_caddy_site_file} <<<"
-${host}:${is_https_port} {
-    reverse_proxy /${path}/* h2c://127.0.0.1:${port}
-    import ${is_caddy_site_file}.add
-}"
-        ;;
-    xhttp)
-        cat >${is_caddy_site_file} <<<"
-${host}:${is_https_port} {
-    reverse_proxy ${path}/* h2c://127.0.0.1:${port}
     import ${is_caddy_site_file}.add
 }"
         ;;

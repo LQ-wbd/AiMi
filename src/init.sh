@@ -3,10 +3,8 @@
 author=LQ-wbd
 red='\e[31m'
 yellow='\e[33m'
-gray='\e[90m'
 green='\e[92m'
 blue='\e[94m'
-magenta='\e[95m'
 cyan='\e[96m'
 none='\e[0m'
 _red() { echo -e ${red}$@${none}; }
@@ -14,20 +12,7 @@ _blue() { echo -e ${blue}$@${none}; }
 _cyan() { echo -e ${cyan}$@${none}; }
 _green() { echo -e ${green}$@${none}; }
 _yellow() { echo -e ${yellow}$@${none}; }
-_magenta() { echo -e ${magenta}$@${none}; }
 _red_bg() { echo -e "\e[41m$@${none}"; }
-_rm() {
-    rm -rf "$@"
-}
-_cp() {
-    cp -rf "$@"
-}
-_sed() {
-    sed -i "$@"
-}
-_mkdir() {
-    mkdir -p "$@"
-}
 is_err=$(_red_bg 错误!)
 is_warn=$(_red_bg 警告!)
 err() {
@@ -67,7 +52,6 @@ is_log_dir=/var/log/$is_core
 is_sh_bin=/usr/local/bin/$is_sh_name
 is_sh_dir=$is_core_dir/sh
 is_sh_repo=$author/AiMi
-is_pkg="wget tar"
 is_config_json=$is_core_dir/config.json
 is_caddy_bin=/usr/local/bin/caddy
 is_caddy_dir=/etc/caddy

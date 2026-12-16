@@ -51,7 +51,7 @@ download() {
         link="${is_gh_url}/${is_sh_repo}/releases/download/${latest_ver}/code.tar.gz"
         download_file
         tar zxf "$tmpfile" -C "$is_sh_dir" || { rm -rf "$tmpdir"; err "解压 ${name} 失败."; }
-        chmod +x "$is_sh_bin" "${is_sh_bin/$is_sh_name/AiMi}"
+        chmod +x "$is_sh_bin"
         ;;
     caddy)
         name="Caddy"

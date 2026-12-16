@@ -324,7 +324,6 @@ ask() {
 create() {
     case $1 in
     server)
-        is_tls=none
         get new
         is_listen_val=$is_listen_addr
         if [[ $host ]]; then
@@ -895,7 +894,6 @@ add() {
         is_add_opts="[port] [remote_addr] [remote_port]"
         ;;
     socks)
-        is_socks=1
         is_use_port=$2
         is_use_socks_user=$3
         is_use_socks_pass=$4
@@ -1243,7 +1241,6 @@ add_relay() {
     fi
     manage restart &
     unset host
-    is_addr=
     get addr
     net=$relay_net
     case $relay_net in
@@ -1529,15 +1526,7 @@ get_protocol() {
         net=
         # 用户输入先经 jq --arg 转义成 JSON 字符串，再拼进配置，避免含 " 搞坏 JSON
         uuid_j=$(jq -n --arg v "$uuid" '$v')
-        password_j=$(jq -n --arg v "$password" '$v')
-        ss_password_j=$(jq -n --arg v "$ss_password" '$v')
-        ss_method_j=$(jq -n --arg v "$ss_method" '$v')
         door_addr_j=$(jq -n --arg v "$door_addr" '$v')
-        is_socks_user_j=$(jq -n --arg v "$is_socks_user" '$v')
-        is_socks_pass_j=$(jq -n --arg v "$is_socks_pass" '$v')
-        is_servername_j=$(jq -n --arg v "$is_servername" '$v')
-        is_private_key_j=$(jq -n --arg v "$is_private_key" '$v')
-        path_j=$(jq -n --arg v "$path" '$v')
         host_j=$(jq -n --arg v "$host" '$v')
         is_tls_key_j=$(jq -n --arg v "$is_tls_key" '$v')
         is_tls_cer_j=$(jq -n --arg v "$is_tls_cer" '$v')
