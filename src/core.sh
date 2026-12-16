@@ -136,8 +136,87 @@ if [[ ! $is_listen_addr ]]; then
         is_listen_addr='0.0.0.0'
     fi
 fi
+# init.sh 读到的实际默认值 (Caddyfile 里的 http/https 端口等), 每轮操作重置时恢复成这个,
+# 不能写死 443, 否则非标准端口的 Caddy 会被重置回 443 与实际监听不一致.
+is_default_http_port=${is_http_port:-80}
+is_default_https_port=${is_https_port:-443}
+is_default_tls_key=${is_tls_key:-$is_core_dir/bin/tls.key}
+is_default_tls_cer=${is_tls_cer:-$is_core_dir/bin/tls.cer}
 msg() {
     echo -e "$@"
+}
+url_encode() {
+    jq -rn --arg v "$1" '$v|@uri'
+}
+is_valid_host() {
+    [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]
+}
+# 清掉上一轮操作留下的单节点状态, 避免第二次添加/更改沿用上次的协议/端口/UUID/密码等.
+# is_tls_key/is_tls_cer/is_http_port/is_https_port 是环境默认值, 恢复成 init 读到的实际值.
+# 模式标志 (is_gen/is_no_auto_tls/is_main_start/is_no_restart/is_new_install) 不动.
+reset_node_state() {
+    unset json_str net is_protocol is_users is_json_add is_tls_json is_path_host_json is_servername is_private_key is_public_key port uuid password ss_password ss_method path host door_addr door_port is_socks_user is_socks_pass is_ver is_psk is_handshake is_reality net_type is_cert_domain username is_json_str is_add_out is_new_json is_listen_val is_tmp_https_port is_up_var_set old_host is_use_tls is_install_caddy is_config_name is_config_file is_no_del_msg is_tcp_http is_no_url_tips is_naive_tips is_quic_add is_url is_insecure is_trusted_cert is_can_change is_info_show is_info_str is_color is_flow is_net_type is_type is_info_uuid is_info_net is_tmp_info_port is_vmess_url is_client is_client_type is_client_id_json is_stream is_stls_detour is_stls_inner_port is_stls_inner_method is_stls_inner_password is_tls_key_json is_tls_cer_json is_addr is_host_dns is_new_protocol is_auto is_set_new_protocol is_change_id is_old_net is_err_tips is_add_opts is_lower is_tmp_use_type is_change is_dont_show_info relay_net relay_protocol relay_password relay_method relay_port relay_server relay_server_port relay_server_password is_relay_file is_relay_on_node is_relay_inbound is_relay_outbound is_relay_out_tag is_run_fail is_use_port is_use_uuid is_use_host is_use_path is_use_pass is_use_method is_use_door_addr is_use_door_port is_use_socks_user is_use_socks_pass is_use_servername is_use_snell_ver is_use_stls_ver is_use_handshake is_use_domain
+    is_tls_key=$is_default_tls_key
+    is_tls_cer=$is_default_tls_cer
+    is_http_port=$is_default_http_port
+    is_https_port=$is_default_https_port
+}
+# 原子写 JSON 配置: 同目录临时文件 -> jq 校验 -> sing-box check (核心存在时) -> 600 -> mv.
+# 覆盖已有文件且内容不同时先备份为 .bak (600). 任一步失败不改动原文件, 返回 1.
+write_json_file() {
+    local is_wj_dest=$1 is_wj_json=$2 is_wj_dir is_wj_tmp is_wj_out
+    is_wj_dir=$(dirname "$is_wj_dest")
+    mkdir -p "$is_wj_dir" || return 1
+    is_wj_tmp=$(mktemp "$is_wj_dir/.tmp.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$is_wj_json" >"$is_wj_tmp"; then
+        rm -f "$is_wj_tmp"
+        return 1
+    fi
+    chmod 600 "$is_wj_tmp"
+    if ! jq -e . "$is_wj_tmp" >/dev/null 2>&1; then
+        rm -f "$is_wj_tmp"
+        warn "生成的配置不是有效 JSON, 原配置未改动."
+        return 1
+    fi
+    if [[ -x $is_core_bin ]]; then
+        if ! is_wj_out=$("$is_core_bin" check -c "$is_wj_tmp" 2>&1); then
+            rm -f "$is_wj_tmp"
+            warn "配置未通过 $is_core_name check, 原配置未改动.${is_wj_out:+\n$is_wj_out}"
+            return 1
+        fi
+    fi
+    if [[ -f $is_wj_dest ]] && ! cmp -s "$is_wj_tmp" "$is_wj_dest" 2>/dev/null; then
+        cp -f "$is_wj_dest" "$is_wj_dest.bak" && chmod 600 "$is_wj_dest.bak"
+    fi
+    if ! mv -f "$is_wj_tmp" "$is_wj_dest"; then
+        rm -f "$is_wj_tmp"
+        return 1
+    fi
+}
+is_service_running() {
+    if systemctl cat "$1" &>/dev/null; then
+        systemctl is-active --quiet "$1" 2>/dev/null
+    else
+        pgrep -x "$1" >/dev/null 2>&1
+    fi
+}
+refresh_status() {
+    if is_service_running "$is_core"; then
+        is_core_status=$(_green running)
+        is_core_stop=
+    else
+        is_core_status=$(_red_bg stopped)
+        is_core_stop=1
+    fi
+    if [[ $is_caddy ]]; then
+        if is_service_running caddy; then
+            is_caddy_status=$(_green running)
+            is_caddy_stop=
+        else
+            is_caddy_status=$(_red_bg stopped)
+            is_caddy_stop=1
+        fi
+    fi
 }
 msg_ul() {
     echo -e "\e[4m$@\e[0m"
@@ -145,7 +224,7 @@ msg_ul() {
 pause() {
     echo
     echo -ne "按 $(_green Enter 回车键) 继续, 或按 $(_red Ctrl + C) 取消."
-    read -rs -d $'\n'
+    read -rs -d $'\n' || true
     echo
 }
 get_uuid() {
@@ -154,8 +233,8 @@ get_uuid() {
 get_ip() {
     [[ $ip || $is_no_auto_tls || $is_gen || $is_dont_get_ip ]] && return
     local ip_line
-    ip_line=$(_wget -4 -qO- https://one.one.one.one/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' | head -n1)
-    [[ -z $ip_line ]] && ip_line=$(_wget -6 -qO- https://one.one.one.one/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' | head -n1)
+    ip_line=$(_wget -t 1 -T 5 -4 -qO- https://one.one.one.one/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' | head -n1)
+    [[ -z $ip_line ]] && ip_line=$(_wget -t 1 -T 5 -6 -qO- https://one.one.one.one/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' | head -n1)
     [[ -z $ip_line ]] && ip_line=$(hostname -I 2>/dev/null | awk '{print $1}')
     [[ $ip_line ]] && ip=$ip_line
     [[ ! $ip ]] && {
@@ -182,10 +261,12 @@ get_pbk() {
     is_private_key=${is_tmp_pbk[0]}
 }
 show_list() {
-    PS3=''
-    COLUMNS=1
-    select i in "$@"; do echo; done &
-    wait
+    # 不用 select: 它会从 stdin 读输入, 和后面的 read 抢, 管道/非 tty 时菜单直接错乱
+    local is_sl_i=0 is_sl_item
+    for is_sl_item in "$@"; do
+        ((is_sl_i++))
+        echo "$is_sl_i) $is_sl_item"
+    done
 }
 is_test() {
     case $1 in
@@ -196,7 +277,7 @@ is_test() {
         [[ $2 =~ ^[1-9][0-9]*$ ]] && ((10#$2 <= 65535)) && echo ok
         ;;
     port_used)
-        [[ $(is_port_used $2) && ! $is_cant_test_port ]] && echo ok
+        [[ $(is_port_used "$2") ]] && echo ok
         ;;
     domain)
         [[ $2 =~ ^[A-Za-z0-9_]([A-Za-z0-9_.-])*\.[A-Za-z0-9_]+$ ]] && echo "$2"
@@ -210,19 +291,19 @@ is_test() {
     esac
 }
 is_port_used() {
-    if [[ $(type -P netstat) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(netstat -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        [[ " ${is_used_port//$'\n'/ } " == *" $1 "* ]] && echo "$1"
-        return
-    fi
-    if [[ $(type -P ss) ]]; then
-        [[ ! $is_used_port ]] && is_used_port="$(ss -tunlp | sed -n 's/.*:\([0-9]\+\).*/\1/p' | sort -nu)"
-        [[ " ${is_used_port//$'\n'/ } " == *" $1 "* ]] && echo "$1"
-        return
-    fi
-    is_cant_test_port=1
-    msg "$is_warn 无法检测端口是否可用."
-    msg "请执行: $(_yellow "${cmd} update -y; ${cmd} install net-tools -y") 来修复此问题."
+    # 直接看 /proc/net/* 的监听套接字: 不依赖 ss/netstat (缺失时旧逻辑把警告文字
+    # 当成占用结果, 所有端口都判占用), 也不缓存 (缓存会让第二次添加拿到旧占用表).
+    # TCP 状态 0A=LISTEN, UDP 状态 07=已绑定未连接.
+    local is_pu_hex is_pu_file
+    printf -v is_pu_hex '%04X' "$1" 2>/dev/null || return
+    for is_pu_file in /proc/net/tcp /proc/net/tcp6; do
+        [[ -r $is_pu_file ]] || continue
+        awk -v p="$is_pu_hex" '$4=="0A" {split($2,a,":"); if (a[2]==p) f=1} END{exit !f}' "$is_pu_file" && { echo "$1"; return; }
+    done
+    for is_pu_file in /proc/net/udp /proc/net/udp6; do
+        [[ -r $is_pu_file ]] || continue
+        awk -v p="$is_pu_hex" '$4=="07" {split($2,a,":"); if (a[2]==p) f=1} END{exit !f}' "$is_pu_file" && { echo "$1"; return; }
+    done
 }
 ask() {
     case $1 in
@@ -280,9 +361,14 @@ ask() {
     [[ $is_tmp_list ]] && show_list "${is_tmp_list[@]}"
     while :; do
         echo -ne $is_opt_input_msg
-        read REPLY
+        # EOF (非 tty/管道结束) 直接退出, 否则空输入死循环刷屏;
+        # 最后一行没换行时 read 返回失败但 REPLY 有值, 先处理这一行.
+        IFS= read -r REPLY || [[ $REPLY ]] || { echo; exit 1; }
+        is_reply_raw=$REPLY
+        REPLY=${REPLY#"${REPLY%%[![:space:]]*}"}
+        REPLY=${REPLY%"${REPLY##*[![:space:]]}"}
         [[ ! $REPLY && $is_emtpy_exit ]] && exit
-        [[ ! $REPLY && $is_default_arg ]] && export $is_ask_set=$is_default_arg && break
+        [[ ! $REPLY && $is_default_arg ]] && printf -v "$is_ask_set" '%s' "$is_default_arg" && break
         [[ "$REPLY" == "${is_str}2${is_get}3${is_opt}3" && $is_ask_set == 'is_main_pick' ]] && {
             msg "\n${is_get}2${is_str}3${is_msg}3b${is_tmp}o${is_opt}y\n" && exit
         }
@@ -312,19 +398,31 @@ ask() {
                 msg "请输入 (y)"
                 continue
             }
-            [[ $REPLY ]] && export $is_ask_set=$REPLY && msg "使用: ${!is_ask_set}" && break
+            if [[ $REPLY ]]; then
+                # 密码类输入保留首尾空格原样, 其余用去空格后的值; 不用 export (带空格会被拆词截断, 还会进子进程环境)
+                is_ask_value=$REPLY
+                [[ $is_ask_set == *pass* || $is_ask_set == *psk* ]] && is_ask_value=$is_reply_raw
+                printf -v "$is_ask_set" '%s' "$is_ask_value"
+                msg "使用: ${!is_ask_set}"
+                break
+            fi
         else
             [[ $(is_test number "$REPLY") ]] && is_ask_result=${is_tmp_list[$REPLY - 1]}
-            [[ $is_ask_result ]] && export $is_ask_set="$is_ask_result" && msg "选择: ${!is_ask_set}" && break
+            [[ $is_ask_result ]] && printf -v "$is_ask_set" '%s' "$is_ask_result" && msg "选择: ${!is_ask_set}" && break
         fi
         msg "输入${is_err}"
     done
-    unset is_opt_msg is_opt_input_msg is_tmp_list is_ask_result is_default_arg is_emtpy_exit
+    unset is_opt_msg is_opt_input_msg is_tmp_list is_ask_result is_default_arg is_emtpy_exit is_reply_raw is_ask_value
 }
 create() {
     case $1 in
     server)
         get new
+        # host 会拼进文件名, 必须先验域名格式, 拒绝 / .. 空格等写到 conf 目录外
+        if [[ $host ]] && ! is_valid_host "$host"; then
+            err "域名格式不正确: $host"
+            return 1
+        fi
         is_listen_val=$is_listen_addr
         if [[ $host ]]; then
             is_config_name=$2-${host}.json
@@ -333,11 +431,28 @@ create() {
             is_config_name=$2-${port}.json
         fi
         is_json_file=$is_conf_dir/$is_config_name
-        [[ $is_change || ! $json_str ]] && get protocol $2
+        [[ $is_change || ! $json_str ]] && get protocol "$2"
         is_add_out='{}'
         [[ $net == "reality" ]] && is_add_out=$(jq -n --arg v "public_key_$is_public_key" '{outbounds:[{type:"direct"},{tag:$v,type:"direct"}]}')
         is_new_json=$(jq -n --arg tag "$is_config_name" --arg type "$is_protocol" --arg listen "$is_listen_val" --argjson port "$port" --argjson out "$is_add_out" "{inbounds:[{tag:\$tag,type:\$type,listen:\$listen,listen_port:\$port,$json_str}]} + \$out")
-        [[ $? != 0 || ! $is_new_json ]] && err "生成配置失败, 原配置未改动."
+        [[ $? != 0 || ! $is_new_json ]] && { err "生成配置失败, 原配置未改动."; return 1; }
+        # ShadowTLS 单独一个入站无法代理, 必须 detour 到内层入站:
+        # 自动补一个只听 127.0.0.1 的 Shadowsocks 内层入站 (凭据在 fix/更改时从旧文件保留).
+        # 用户手动配了 detour 指向别处 (无内层入站) 时不补, 保留手动 detour.
+        if [[ $is_protocol == 'shadowtls' ]] && [[ ! $is_stls_detour || $is_stls_inner_port ]]; then
+            [[ ! $is_stls_inner_method ]] && is_stls_inner_method=chacha20-ietf-poly1305
+            [[ ! $is_stls_inner_password ]] && get_uuid && is_stls_inner_password=$tmp_uuid
+            [[ ! $is_stls_inner_port ]] && get_port && is_stls_inner_port=$tmp_port
+            is_new_json=$(jq --arg tag "$is_config_name-ss" --argjson iport "$is_stls_inner_port" --arg method "$is_stls_inner_method" --arg pass "$is_stls_inner_password" '.inbounds[0].detour=$tag | .inbounds += [{tag:$tag,type:"shadowsocks",listen:"127.0.0.1",listen_port:$iport,network:"tcp",method:$method,password:$pass}]' <<<"$is_new_json")
+            [[ $? != 0 || ! $is_new_json ]] && { err "生成 ShadowTLS 内层配置失败, 原配置未改动."; return 1; }
+        fi
+        # fix/更改时保留已有中转 (relay 出站 + route), 不再静默剥掉; 入站 tag 变了同步改 route 引用.
+        if [[ $is_change && $is_config_file && -f $is_conf_dir/$is_config_file ]] && jq -e '[.outbounds[]? | select(.tag | startswith("relay-"))] | length > 0' "$is_conf_dir/$is_config_file" >/dev/null 2>&1; then
+            is_new_json=$(jq --arg oldtag "$is_config_file" --arg newtag "$is_config_name" --slurpfile old "$is_conf_dir/$is_config_file" '($old[0]) as $o | .outbounds = ((.outbounds // []) + [$o.outbounds[]? | select(.tag | startswith("relay-"))]) | if ([.outbounds[].tag] | index("direct")) then . else .outbounds += [{tag:"direct",type:"direct"}] end | .route = ($o.route // {final:"direct",rules:[]}) | .route.rules = [(.route.rules // [])[] | if .inbound then .inbound = [.inbound[] | if . == $oldtag then $newtag else . end] else . end]' <<<"$is_new_json")
+            [[ $? != 0 || ! $is_new_json ]] && { err "保留中转配置失败, 原配置未改动."; return 1; }
+        elif [[ ! $is_change && -f $is_json_file ]] && jq -e '[.outbounds[]? | select(.tag | startswith("relay-"))] | length > 0' "$is_json_file" >/dev/null 2>&1; then
+            warn "同名配置 ($is_config_name) 已存在且带中转, 覆盖后中转将被移除 (原文件备份为 $is_config_name.bak)."
+        fi
         [[ $is_test_json ]] && return
         [[ $is_gen ]] && {
             msg
@@ -345,10 +460,9 @@ create() {
             msg
             return
         }
-        cat <<<$is_new_json >$is_json_file
-        [[ $? != 0 ]] && err "写入配置失败, 原配置未改动."
+        write_json_file "$is_json_file" "$is_new_json" || { err "写入配置失败, 原配置未改动."; return 1; }
         unset is_conf_dir_empty
-        [[ $is_change && $is_config_file && $is_config_file != $is_config_name ]] && is_no_del_msg=1 && del $is_config_file
+        [[ $is_change && $is_config_file && $is_config_file != $is_config_name ]] && is_no_del_msg=1 && del "$is_config_file"
         if [[ $is_new_install ]]; then
             create config.json
         fi
@@ -357,18 +471,20 @@ create() {
 
                 warn "QUIC 传输无法由 Caddy 终结 TLS, 已跳过 Caddy, 节点自带(自签)证书公网监听; 客户端需跳过证书校验."
             else
-                create caddy $net
+                create caddy "$net"
             fi
         fi
-        [[ ! $is_no_restart ]] && manage restart &
+        [[ ! $is_no_restart ]] && manage restart
         ;;
     client)
         is_client=1
-        get info $2
+        get info "$2"
         get client-json
         [[ ! $is_client_id_json ]] && err "($is_config_name) 不支持生成客户端配置."
-        is_new_json=$(jq "{outbounds:[{tag:\"$is_config_name\",type:\"$is_client_type\",$is_client_id_json$is_stream}]}" <<<{})
-        msg "\n------------- $is_config_name & 客户端配置 (AiMi) -------------"
+        is_new_json=$(jq -n --arg tag "$is_config_name" --argjson ob "$is_client_id_json" '{outbounds: [($ob | if type == "array" then .[] else .tag = $tag end)]}')
+        [[ $? != 0 || ! $is_new_json ]] && err "生成客户端配置失败."
+        msg "
+------------- $is_config_name & 客户端配置 (AiMi) -------------"
         msg
         jq <<<$is_new_json
         msg
@@ -376,12 +492,12 @@ create() {
     caddy)
         load caddy.sh
         [[ $is_install_caddy ]] && caddy_config new
-        [[ ! $(grep "$is_caddy_conf" $is_caddyfile) ]] && {
-            msg "import $is_caddy_conf/*.conf" >>$is_caddyfile
+        [[ ! $(grep -F "$is_caddy_conf" "$is_caddyfile" 2>/dev/null) ]] && {
+            msg "import $is_caddy_conf/*.conf" >>"$is_caddyfile"
         }
-        [[ ! -d $is_caddy_conf ]] && mkdir -p $is_caddy_conf
-        caddy_config $2
-        [[ ! $is_no_restart ]] && manage restart caddy &
+        [[ ! -d $is_caddy_conf ]] && mkdir -p "$is_caddy_conf"
+        caddy_config "$2"
+        [[ ! $is_no_restart ]] && manage restart caddy
         ;;
     config.json)
         is_log='log:{output:"/var/log/'$is_core'/access.log",level:"info","timestamp":true}'
@@ -396,20 +512,30 @@ create() {
         fi
         is_ntp='ntp:{"enabled":true,"server":"time.apple.com"},'
         if [[ -f $is_config_json ]]; then
-            [[ $(jq .ntp.enabled $is_config_json) != "true" ]] && is_ntp=
+            [[ $(jq .ntp.enabled "$is_config_json" 2>/dev/null) != "true" ]] && is_ntp=
         else
             [[ ! $is_ntp_on ]] && is_ntp=
         fi
         is_outbounds='outbounds:[{tag:"direct",type:"direct"}]'
         is_server_config_json=$(jq "{$is_log,$is_dns,$is_ntp${is_dns_route}$is_outbounds}" <<<{})
-        cat <<<$is_server_config_json >$is_config_json
-        manage restart &
+        [[ $? != 0 || ! $is_server_config_json ]] && { err "生成 config.json 失败, 原配置未改动."; return 1; }
+        # 重生成时保留用户已有的 dns/route (非空才保留: 旧版 dns:{} 要升级成新默认,
+        # 保留空 dns 会让新版核心没有默认解析器). 保留了自定义 dns 但没有 route 时,
+        # 若自定义 dns 里没有 local 标签, 去掉新 route 里对 local 的引用避免 check 失败.
+        if [[ -f $is_config_json ]] && jq -e . "$is_config_json" >/dev/null 2>&1; then
+            is_server_config_json=$(jq --argjson new "$is_server_config_json" '. as $o | $new | if (($o.dns // {}) | length > 0) then .dns = $o.dns else . end | if (($o.route // {}) | length > 0) then .route = $o.route elif (($o.dns // {}) | length > 0) and (([$o.dns.servers[]?.tag] | index("local")) | not) then del(.route) else . end' "$is_config_json")
+            [[ $? != 0 || ! $is_server_config_json ]] && { err "合并已有 dns/route 失败, 原配置未改动."; return 1; }
+        fi
+        write_json_file "$is_config_json" "$is_server_config_json" || { err "写入 config.json 失败, 原配置未改动."; return 1; }
+        [[ ! $is_no_restart ]] && manage restart
         ;;
     esac
 }
 change() {
     is_change=1
     is_dont_show_info=1
+    # auto/新协议标志每轮重新判定, 不能沿用上一次更改的
+    unset is_auto is_set_new_protocol
     if [[ $2 ]]; then
         case ${2,,} in
         full)
@@ -451,15 +577,18 @@ change() {
         web | proxy-site)
             is_change_id=11
             ;;
+        user | username)
+            is_change_id=12
+            ;;
         *)
-            [[ $is_try_change ]] && return
+            [[ $is_try_change ]] && { unset is_change is_dont_show_info; return; }
             err "无法识别 ($2) 更改类型."
             ;;
         esac
     fi
-    [[ $is_try_change ]] && return
+    [[ $is_try_change ]] && { unset is_change is_dont_show_info; return; }
     [[ $is_dont_auto_exit ]] && {
-        get info $1
+        get info "$1"
     } || {
         [[ $is_change_id ]] && {
             is_change_msg=${change_list[$is_change_id]}
@@ -468,14 +597,10 @@ change() {
             }
             [[ $is_change_msg ]] && _green "\n快速执行: $is_change_msg"
         }
-        info $1
+        info "$1"
         [[ $is_auto_get_config ]] && msg "\n自动选择: $is_config_file"
     }
     is_old_net=$net
-    if [[ $(jq -r '.outbounds[0].server // empty' $is_conf_dir/$is_config_file 2>/dev/null) ]]; then
-        warn "($is_config_file) 是中转节点配置, 不支持更改, 如需修改请删除后重新添加."
-        return
-    fi
     [[ $is_tcp_http ]] && net=http
     [[ $host ]] && net=$is_protocol-$net-tls
     [[ $is_reality && $net_type =~ 'http' ]] && net=rh2
@@ -487,11 +612,11 @@ change() {
     }
     case $is_change_id in
     full)
-        add $net ${@:3}
+        add "$net" "${@:3}"
         ;;
     0)
         is_set_new_protocol=1
-        add ${@:3}
+        add "${@:3}"
         ;;
     1)
         is_new_port=$3
@@ -506,33 +631,34 @@ change() {
             net=$is_old_net
             is_https_port=$is_new_port
             load caddy.sh
-            caddy_config $net
-            manage restart caddy &
+            caddy_config "$net"
+            manage restart caddy
             info
         else
-            add $net $is_new_port
+            add "$net" "$is_new_port"
         fi
         ;;
     2)
         is_new_host=$3
         [[ ! $host ]] && err "($is_config_file) 不支持更改域名."
         [[ ! $is_new_host ]] && ask string is_new_host "请输入新域名:"
+        is_valid_host "$is_new_host" || err "域名格式不正确: $is_new_host"
         old_host=$host
-        add $net $is_new_host
+        add "$net" "$is_new_host"
         ;;
     3)
         is_new_path=$3
         [[ ! $path ]] && err "($is_config_file) 不支持更改路径."
         [[ $is_auto ]] && get_uuid && is_new_path=/$tmp_uuid
         [[ ! $is_new_path ]] && ask string is_new_path "请输入新路径:"
-        add $net auto auto $is_new_path
+        add "$net" auto auto "$is_new_path"
         ;;
     4)
         is_new_pass=$3
         if [[ $ss_password || $password ]]; then
             [[ $is_auto ]] && {
                 get_uuid && is_new_pass=$tmp_uuid
-                [[ $ss_password ]] && is_new_pass=$(get ss2022)
+                [[ $ss_password ]] && is_new_pass=$(get ss2022 "$ss_method")
             }
         else
             err "($is_config_file) 不支持更改密码."
@@ -541,14 +667,14 @@ change() {
         password=$is_new_pass
         ss_password=$is_new_pass
         is_socks_pass=$is_new_pass
-        add $net
+        add "$net"
         ;;
     5)
         is_new_uuid=$3
         [[ ! $uuid ]] && err "($is_config_file) 不支持更改 UUID."
         [[ $is_auto ]] && get_uuid && is_new_uuid=$tmp_uuid
         [[ ! $is_new_uuid ]] && ask string is_new_uuid "请输入新 UUID:"
-        add $net auto $is_new_uuid
+        add "$net" auto "$is_new_uuid"
         ;;
     6)
         is_new_method=$3
@@ -558,14 +684,14 @@ change() {
             ask set_ss_method
             is_new_method=$ss_method
         }
-        add $net auto auto $is_new_method
+        add "$net" auto auto "$is_new_method"
         ;;
     7)
         is_new_door_addr=$3
         [[ $net != 'direct' ]] && err "($is_config_file) 不支持更改目标地址."
         [[ ! $is_new_door_addr ]] && ask string is_new_door_addr "请输入新的目标地址:"
         door_addr=$is_new_door_addr
-        add $net
+        add "$net"
         ;;
     8)
         is_new_door_port=$3
@@ -574,7 +700,7 @@ change() {
             ask string door_port "请输入新的目标端口:"
             is_new_door_port=$door_port
         }
-        add $net auto auto $is_new_door_port
+        add "$net" auto auto "$is_new_door_port"
         ;;
     9)
         is_new_private_key=$3
@@ -582,7 +708,7 @@ change() {
         [[ ! $is_reality ]] && err "($is_config_file) 不支持更改密钥."
         if [[ $is_auto ]]; then
             get_pbk
-            add $net
+            add "$net"
         else
             [[ $is_new_private_key && ! $is_new_public_key ]] && {
                 err "无法找到 Public key."
@@ -616,7 +742,7 @@ change() {
             is_private_key=$is_new_private_key
             is_public_key=$is_new_public_key
             is_test_json=
-            add $net
+            add "$net"
         fi
         ;;
     10)
@@ -628,7 +754,7 @@ change() {
         [[ $(grep -i "^github.com$" <<<$is_servername) ]] && {
             err "墙啦"
         }
-        add $net
+        add "$net"
         ;;
     11)
         is_new_proxy_site=$3
@@ -637,36 +763,38 @@ change() {
         }
         [[ ! -f $is_caddy_conf/${host}.conf.add ]] && err "无法配置伪装网站."
         [[ ! $is_new_proxy_site ]] && ask string is_new_proxy_site "请输入新的伪装网站 (例如 example.com):"
-        proxy_site=$(sed 's#^.*//##;s#/$##' <<<$is_new_proxy_site)
+        proxy_site=$(sed 's#^.*//##;s#/$##' <<<"$is_new_proxy_site")
+        is_valid_host "$proxy_site" || err "伪装网站域名格式不正确: $proxy_site"
         [[ $(grep -i "^github.com$" <<<$proxy_site) ]] && {
             err "墙啦"
         } || {
             load caddy.sh
             caddy_config proxy
-            manage restart caddy &
+            manage restart caddy
         }
         msg "\n已更新伪装网站为: $(_green $proxy_site) \n"
         ;;
     12)
         [[ ! $is_socks_user ]] && err "($is_config_file) 不支持更改用户名 (Username)."
-        ask string is_socks_user "请输入新用户名 (Username):"
-        add $net
+        [[ $3 ]] && is_socks_user=$3 || ask string is_socks_user "请输入新用户名 (Username):"
+        add "$net"
         ;;
     esac
-    is_change=
+    unset is_change is_change_id is_auto is_set_new_protocol is_old_net
 }
 del() {
     [[ $is_conf_dir_empty && $(ls $is_conf_dir | grep '\.json$') ]] && unset is_conf_dir_empty
     [[ $is_conf_dir_empty ]] && return
     is_dont_get_ip=1
-    [[ ! $is_config_file ]] && get info $1
+    [[ ! $is_config_file ]] && get info "$1"
     if [[ $is_config_file ]]; then
         if [[ $is_main_start && ! $is_no_del_msg ]]; then
             msg "\n是否删除配置文件?: $is_config_file"
             pause
         fi
-        rm -rf $is_conf_dir/"$is_config_file"
-        [[ ! $is_new_json && ! $is_no_restart ]] && manage restart &
+        case $is_config_file in */*) err "配置文件名不正确: $is_config_file"; return 1;; esac
+        rm -f "$is_conf_dir/$is_config_file"
+        [[ ! $is_new_json && ! $is_no_restart ]] && manage restart
         [[ ! $is_no_del_msg ]] && _green "\n已删除: $is_config_file\n"
         [[ $is_caddy ]] && {
             is_del_host=$host
@@ -675,8 +803,8 @@ del() {
                 is_del_host=$old_host
             }
             [[ $is_del_host && $host != $old_host ]] && {
-                rm -rf $is_caddy_conf/$is_del_host.conf $is_caddy_conf/$is_del_host.conf.add
-                [[ ! $is_new_json && ! $is_no_restart ]] && manage restart caddy &
+                rm -f "$is_caddy_conf/$is_del_host.conf" "$is_caddy_conf/$is_del_host.conf.add"
+                [[ ! $is_new_json && ! $is_no_restart ]] && manage restart caddy
             }
         }
     fi
@@ -686,6 +814,7 @@ del() {
     fi
     unset is_dont_get_ip
     [[ $is_dont_auto_exit ]] && unset is_config_file
+    return 0
 }
 uninstall() {
     if [[ $is_caddy ]]; then
@@ -696,12 +825,14 @@ uninstall() {
     fi
     manage stop &>/dev/null
     manage disable &>/dev/null
-    rm -rf $is_core_dir $is_log_dir $is_sh_bin ${is_sh_bin/$is_sh_name/万物} /lib/systemd/system/$is_core.service
+    # $is_core_dir 内的 .backup.* 随目录一并删除; 命令链接与 unit 的 .bak 在目录外, 单独删.
+    # /usr/bin/jq.bak 是系统原文件的备份, 不删.
+    rm -rf $is_core_dir $is_log_dir $is_sh_bin ${is_sh_bin}.bak ${is_sh_bin/$is_sh_name/万物} ${is_sh_bin/$is_sh_name/万物}.bak /lib/systemd/system/$is_core.service /lib/systemd/system/$is_core.service.bak
     sed -i "/alias $is_sh_name=/d;/alias AiMi=/d" /root/.bashrc
     if [[ $REPLY == '2' ]]; then
         manage stop caddy &>/dev/null
         manage disable caddy &>/dev/null
-        rm -rf $is_caddy_dir $is_caddy_data $is_caddy_bin /lib/systemd/system/caddy.service
+        rm -rf $is_caddy_dir $is_caddy_data $is_caddy_bin /lib/systemd/system/caddy.service /lib/systemd/system/caddy.service.bak
     fi
     systemctl daemon-reload &>/dev/null
     [[ $is_install_sh ]] && return
@@ -711,6 +842,8 @@ uninstall() {
 }
 manage() {
     [[ $is_dont_auto_exit ]] && return
+    local is_do_rc is_wait_i
+    is_run_fail=
     case $1 in
     1 | start)
         is_do=start
@@ -720,6 +853,7 @@ manage() {
     2 | stop)
         is_do=stop
         is_do_msg=停止
+        is_test_run=
         ;;
     3 | r | restart)
         is_do=restart
@@ -729,6 +863,7 @@ manage() {
     *)
         is_do=$1
         is_do_msg=$1
+        is_test_run=
         ;;
     esac
     case $2 in
@@ -743,20 +878,41 @@ manage() {
         is_do_name_msg=$is_core_name
         ;;
     esac
-    systemctl $is_do $is_do_name
-    [[ $is_test_run && ! $is_new_install ]] && {
-        sleep 2
-        if [[ ! $(pgrep -f $is_run_bin) ]]; then
-            is_run_fail=${is_do_name_msg,,}
-            [[ ! $is_no_manage_msg ]] && {
-                msg
-                warn "($is_do_msg) $is_do_name_msg 失败"
-                _yellow "检测到运行失败, 自动执行测试运行."
-                get test-run
-                _yellow "测试结束, 请按 Enter 退出."
-            }
+    systemctl "$is_do" "$is_do_name"
+    is_do_rc=$?
+    # 首次安装时服务可能还没装好, 安装流程自己会验证, 这里不等待不误报
+    [[ $is_new_install ]] && return $is_do_rc
+    if [[ $is_do == 'stop' ]]; then
+        for is_wait_i in 1 2 3 4 5 6 7 8 9 10; do
+            is_service_running "$is_do_name" || return 0
+            sleep 0.5
+        done
+        is_run_fail=${is_do_name_msg,,}
+        [[ ! $is_no_manage_msg ]] && warn "(停止) $is_do_name_msg 失败, 进程仍在运行."
+        return 1
+    fi
+    if [[ $is_test_run ]]; then
+        # 等进程真正起来再报成功 (systemctl is-active 优先, 无 unit 时看进程名),
+        # 起来后再等 1 秒复查, 避免配置错误秒退却报成功.
+        for is_wait_i in 1 2 3 4 5 6 7 8 9 10; do
+            is_service_running "$is_do_name" && break
+            sleep 0.5
+        done
+        if is_service_running "$is_do_name"; then
+            sleep 1
+            is_service_running "$is_do_name" && return 0
         fi
-    }
+        is_run_fail=${is_do_name_msg,,}
+        [[ ! $is_no_manage_msg ]] && {
+            msg
+            warn "($is_do_msg) $is_do_name_msg 失败"
+            _yellow "检测到运行失败, 自动执行测试运行."
+            get test-run
+            _yellow "测试结束, 请按 Enter 退出."
+        }
+        return 1
+    fi
+    return $is_do_rc
 }
 # 参数校验失败即退出：$1=is_test 类型 $2=待校验值 $3=错误信息
 must_test() {
@@ -775,8 +931,10 @@ add() {
     # 否则新建会沿用旧节点的协议/端口/UUID/密钥（例如选 hy2 却建成 vless）。
     # 更改流程（is_change=1）要沿用旧值，不清。
     # 注意：is_tls_key/is_tls_cer/is_https_port 是 init.sh 设的环境默认值（自签证书/443），不是单节点状态，不能 unset，只能恢复成默认值，否则自签 TLS 节点会因证书路径为空起不来。
-    [[ ! $is_change ]] && unset json_str net is_protocol is_users is_json_add is_tls_json is_path_host_json is_servername is_private_key is_public_key port uuid password ss_password ss_method path host door_addr door_port is_socks_user is_socks_pass is_ver is_psk is_handshake is_reality net_type is_cert_domain username is_json_str is_add_out is_new_json is_listen_val is_tmp_https_port is_up_var_set old_host is_use_tls is_install_caddy is_config_name is_config_file
-    [[ ! $is_change ]] && is_tls_key=$is_core_dir/bin/tls.key is_tls_cer=$is_core_dir/bin/tls.cer is_https_port=443
+    [[ ! $is_change ]] && reset_node_state
+    # is_use_*/is_new_protocol 由本次参数重新判定: 沿用上次会串协议/域名/密码,
+    # 无法识别的协议名也会被上次的值掩盖. 更改流程同样要重新判定.
+    unset is_use_port is_use_uuid is_use_host is_use_path is_use_pass is_use_method is_use_door_addr is_use_door_port is_use_socks_user is_use_socks_pass is_use_servername is_use_snell_ver is_use_stls_ver is_use_handshake is_use_domain is_use_tls is_new_protocol is_add_opts is_err_tips is_lower
     is_lower=${1,,}
     if [[ $is_lower ]]; then
         case $is_lower in
@@ -984,21 +1142,6 @@ add() {
         [[ $is_use_handshake ]] && is_handshake=$is_use_handshake
 
 
-        if [[ ${is_new_protocol,,} == 'naive' && ! $is_gen && ! $is_no_auto_tls && ! $is_use_domain && ! $is_cert_domain ]]; then
-            [[ $is_main_start ]] && ask string is_use_domain "Naive 必须使用受信任证书, 请输入用于申请证书的域名:"
-            [[ ! $is_use_domain ]] && {
-                err "Naive 必须使用受信任证书, 请提供域名: $is_sh_name add naive [port] [username] [password] [domain]"
-            }
-        fi
-        [[ $is_use_domain && ! $is_gen ]] && {
-            [[ $is_no_auto_tls ]] && {
-                err "no-auto-tls 模式下不会自动申请证书, 请去掉参数 ($is_use_domain)."
-            }
-            [[ ! $(grep -E '^[a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}$' <<<"$is_use_domain") ]] && {
-                err "($is_use_domain) 不是一个有效的域名. $is_err_tips"
-            }
-            get cert $is_use_domain
-        }
         [[ ${is_new_protocol,,} == 'snell' && $is_ver && ! $(egrep -o '^[56]$' <<<"$is_ver") ]] && {
             err "($is_ver) 不是一个可用的 Snell 版本, 可选: 5 或 6. $is_err_tips"
         }
@@ -1006,6 +1149,26 @@ add() {
             err "($is_ver) 不是一个可用的 ShadowTLS 版本, 可选: 1, 2 或 3. $is_err_tips"
         }
     fi
+    # Naive 无域名会用自签名证书, 客户端连不上: 新建时必须给域名申请受信任证书
+    # (更改/fix 已有节点不拦, gen 只打印配置不拦, no-auto-tls 明确警告自备证书).
+    if [[ ${is_new_protocol,,} == 'naive' && ! $is_change && ! $is_gen && ! $is_use_domain && ! $is_cert_domain ]]; then
+        if [[ $is_no_auto_tls ]]; then
+            warn "Naive 需要受信任证书, no-auto-tls 下请自行把受信任证书放到 $is_tls_cer / $is_tls_key, 自签名证书客户端连不上."
+        else
+            [[ $is_main_start ]] && ask string is_use_domain "Naive 必须使用受信任证书, 请输入用于申请证书的域名:"
+            [[ ! $is_use_domain ]] && err "Naive 必须使用受信任证书, 请提供域名: $is_sh_name add naive [port] [username] [password] [domain]"
+        fi
+    fi
+    [[ $is_use_domain && ! $is_gen ]] && {
+        [[ $is_no_auto_tls ]] && {
+            err "no-auto-tls 模式下不会自动申请证书, 请去掉参数 ($is_use_domain)."
+        }
+        is_valid_host "$is_use_domain" || {
+            err "($is_use_domain) 不是一个有效的域名. $is_err_tips"
+        }
+        get cert "$is_use_domain"
+    }
+    [[ $host ]] && ! is_valid_host "$host" && err "域名格式不正确: $host"
     if [[ $is_use_tls ]]; then
         if [[ ! $is_no_auto_tls && ! $is_caddy && ! $is_gen ]]; then
             [[ $(is_test port_used 80) || $(is_test port_used 443) ]] && {
@@ -1014,13 +1177,16 @@ add() {
                 get_port
                 is_https_port=$tmp_port
                 warn "端口 (80 或 443) 已经被占用, 你也可以考虑使用 no-auto-tls"
-                msg "\n Caddy 将使用非标准端口实现自动配置 TLS, HTTP:$is_http_port HTTPS:$is_https_port\n"
-                msg "请确定是否继续???"
+                msg "\n Caddy 将使用非标准端口 HTTP:$is_http_port HTTPS:$is_https_port, 但 Let's Encrypt 的 HTTP/TLS-ALPN 验证需要公网能访问 80/443, 非标准端口下证书很可能申请不到, 节点可能无法使用 (该域名已有 Caddy 证书时除外).\n"
+                msg "建议先释放 80/443, 或改用 no-auto-tls 自备证书. 请确定是否继续???"
                 pause
+                is_default_http_port=$is_http_port
+                is_default_https_port=$is_https_port
             }
             is_install_caddy=1
         fi
         [[ ! $host ]] && ask string host "请输入域名:"
+        is_valid_host "$host" || err "域名格式不正确: $host"
         get host-test
     else
         if [[ $is_main_start ]]; then
@@ -1070,36 +1236,48 @@ add() {
         [[ ! $door_addr ]] && ask string door_addr "请输入目标地址:"
         [[ ! $door_port ]] && ask string door_port "请输入目标端口:"
     fi
-    if [[ $(grep 2022 <<<$ss_method) ]]; then
+    if [[ $(grep 2022 <<<$ss_method) && -x $is_core_bin ]]; then
         [[ $ss_password ]] && {
             is_test_json=1
             create server Shadowsocks
             [[ ! $tmp_uuid ]] && get_uuid
-            is_test_json_save=$is_conf_dir/tmp-test-$tmp_uuid
-            cat <<<"$is_new_json" >$is_test_json_save
-            $is_core_bin check -c $is_test_json_save &>/dev/null
+            is_test_json_save=$(mktemp)
+            cat <<<"$is_new_json" >"$is_test_json_save"
+            "$is_core_bin" check -c "$is_test_json_save" &>/dev/null
             if [[ $? != 0 ]]; then
                 warn "Shadowsocks 协议 ($ss_method) 不支持使用密码 ($(_red_bg $ss_password))\n\n你可以使用命令: $(_green $is_sh_name ss2022) 生成支持的密码.\n\n脚本将自动创建可用密码:)"
                 ss_password=
                 json_str=
             fi
             is_test_json=
-            rm -f $is_test_json_save
+            rm -f "$is_test_json_save"
         }
     fi
     if [[ $is_install_caddy ]]; then
         get install-caddy
     fi
-    create server $is_new_protocol
+    create server "$is_new_protocol" || return 1
     info
 }
 add_relay() {
-    is_dont_show_info=
-    unset relay_net relay_protocol relay_password relay_method relay_port relay_server relay_server_port relay_server_password
+    # 先清上一轮状态: 否则会把中转加到上次查看/删除的节点上
+    reset_node_state
     if [[ $1 ]]; then
-        is_relay_file=$(find "$is_conf_dir" -maxdepth 1 -type f -name '*.json' ! -name '*dynamic-port-*-link*' -printf '%f\n' 2>/dev/null | grep -F -i "$1" | head -n1)
+        # 子串匹配可能命中多个节点改错对象: 精确文件名优先, 唯一子串才用, 多个直接报错
+        is_relay_matches=()
+        while IFS= read -r is_relay_f; do
+            is_relay_matches+=("$is_relay_f")
+        done < <(find "$is_conf_dir" -maxdepth 1 -type f -name '*.json' ! -name '*dynamic-port-*-link*' -printf '%f\n' 2>/dev/null | grep -F -i -- "$1")
+        for is_relay_f in "${is_relay_matches[@]}"; do
+            [[ ${is_relay_f,,} == "${1,,}" ]] && is_relay_file=$is_relay_f && break
+        done
+        [[ ! $is_relay_file && ${#is_relay_matches[@]} -eq 1 ]] && is_relay_file=${is_relay_matches[0]}
+        if [[ ! $is_relay_file && ${#is_relay_matches[@]} -gt 1 ]]; then
+            err "($1) 匹配到多个配置: ${is_relay_matches[*]}, 请使用完整文件名."
+            return 1
+        fi
         if [[ $is_relay_file ]]; then
-            get info $is_relay_file
+            get info "$is_relay_file"
             relay_net=$net
             relay_server=$2
             relay_server_port=$3
@@ -1152,7 +1330,7 @@ add_relay() {
     fi
     if [[ ! $relay_password ]]; then
         if [[ $relay_net == 'ss' && $(grep 2022 <<<$relay_method) ]]; then
-            relay_password=$(get ss2022)
+            relay_password=$(get ss2022 "$relay_method")
         else
             get_uuid
             relay_password=$tmp_uuid
@@ -1189,14 +1367,15 @@ add_relay() {
     [[ ! $relay_server_port ]] && {
         while :; do
             echo -ne "请输入落地服务器端口:"
-            read relay_server_port
+            IFS= read -r relay_server_port || [[ $relay_server_port ]] || { echo; exit 1; }
+            relay_server_port=${relay_server_port//[[:space:]]/}
             [[ $(is_test port "$relay_server_port") ]] && break
             msg "输入错误, 请输入正确的端口 (1-65535)"
         done
     }
     if [[ ! $relay_server_password ]]; then
         if [[ $relay_net == 'ss' && $(grep 2022 <<<$relay_method) ]]; then
-            relay_server_password=$(get ss2022)
+            relay_server_password=$(get ss2022 "$relay_method")
             msg "Shadowsocks 2022 落地密码: $relay_server_password"
         else
             is_default_arg=$relay_password
@@ -1219,7 +1398,7 @@ add_relay() {
         ;;
     tuic)
         is_relay_inbound="type:\"tuic\",listen:\"$is_listen_addr\",listen_port:$relay_port,users:[{uuid:$relay_password_j,password:$relay_password_j}],congestion_control:\"bbr\",tls:{enabled:true,alpn:[\"h3\"],key_path:\"$is_tls_key\",certificate_path:\"$is_tls_cer\"}"
-        is_relay_outbound="type:\"tuic\",server:$relay_server_j,server_port:$relay_server_port,uuid:$relay_password_j,password:$relay_server_password_j,congestion_control:\"bbr\",tls:{enabled:true,alpn:[\"h3\"],insecure:true}"
+        is_relay_outbound="type:\"tuic\",server:$relay_server_j,server_port:$relay_server_port,uuid:$relay_server_password_j,password:$relay_server_password_j,congestion_control:\"bbr\",tls:{enabled:true,alpn:[\"h3\"],insecure:true}"
         ;;
     ss | shadowsocks)
         is_relay_inbound="type:\"shadowsocks\",listen:\"$is_listen_addr\",listen_port:$relay_port,method:$relay_method_j,password:$relay_password_j"
@@ -1229,18 +1408,18 @@ add_relay() {
     is_relay_out_tag=relay-$relay_port
     if [[ $is_config_file ]]; then
         is_relay_out_obj=$(jq -c "{tag:\"$is_relay_out_tag\",$is_relay_outbound}" <<<{})
-        is_new_json=$(jq --argjson ob "$is_relay_out_obj" --arg tag "$is_relay_out_tag" --arg inb "$is_config_file" '.outbounds=[.outbounds[]? | select(.tag != $tag)] + [$ob] | .route={final:"direct",rules:[.route.rules[]? | select(.outbound != $tag)] + [{inbound:[$inb],action:"route",outbound:$tag}]}' $is_conf_dir/$is_config_file)
-        [[ $? != 0 || ! $is_new_json ]] && err "生成中继配置失败, 原配置未改动."
-        cat <<<$is_new_json >$is_conf_dir/$is_config_file
+        is_new_json=$(jq --argjson ob "$is_relay_out_obj" --arg tag "$is_relay_out_tag" --arg inb "$is_config_file" '.outbounds=([.outbounds[]? | select(.tag != $tag and .tag != "direct")] + [{tag:"direct",type:"direct"}, $ob]) | .route={final:"direct",rules:([.route.rules[]? | select(.outbound != $tag)] + [{inbound:[$inb],action:"route",outbound:$tag}])}' "$is_conf_dir/$is_config_file")
+        [[ $? != 0 || ! $is_new_json ]] && { err "生成中继配置失败, 原配置未改动."; return 1; }
+        write_json_file "$is_conf_dir/$is_config_file" "$is_new_json" || { err "写入中继配置失败, 原配置未改动."; return 1; }
         is_relay_on_node=1
     else
         is_config_name=$relay_protocol-Relay-$relay_port.json
-        is_new_json=$(jq "{inbounds:[{tag:\"$is_config_name\",$is_relay_inbound}],outbounds:[{tag:\"$is_relay_out_tag\",$is_relay_outbound}],route:{final:\"direct\",rules:[{inbound:[\"$is_config_name\"],action:\"route\",outbound:\"$is_relay_out_tag\"}]}}" <<<{})
-        [[ $? != 0 || ! $is_new_json ]] && err "生成中继配置失败."
-        cat <<<$is_new_json >$is_conf_dir/$is_config_name
+        is_new_json=$(jq "{inbounds:[{tag:\"$is_config_name\",$is_relay_inbound}],outbounds:[{tag:\"$is_relay_out_tag\",$is_relay_outbound},{tag:\"direct\",type:\"direct\"}],route:{final:\"direct\",rules:[{inbound:[\"$is_config_name\"],action:\"route\",outbound:\"$is_relay_out_tag\"}]}}" <<<{})
+        [[ $? != 0 || ! $is_new_json ]] && { err "生成中继配置失败."; return 1; }
+        write_json_file "$is_conf_dir/$is_config_name" "$is_new_json" || { err "写入中继配置失败."; return 1; }
     fi
-    manage restart &
-    unset host
+    manage restart
+    unset host is_cert_domain
     get addr
     net=$relay_net
     case $relay_net in
@@ -1258,10 +1437,10 @@ add_relay() {
     }
     if [[ $is_relay_on_node ]]; then
         unset is_protocol
-        info $is_config_file
+        info "$is_config_file"
         msg "\n$(_green 已给节点 $is_config_file 添加中转)\n"
     else
-        info $is_config_name
+        info "$is_config_name"
         msg "\n$(_green 已添加中转节点: $is_config_name)\n"
     fi
     msg "落地地址 (remote addr): $relay_server"
@@ -1276,13 +1455,24 @@ get_cert() {
             err "($is_cert_domain) 不是一个有效的域名."
         }
         is_cert_dir=$is_caddy_data/certificates
-        is_cert_crt=$(ls -t $is_cert_dir/*/$is_cert_domain/$is_cert_domain.crt 2>/dev/null | head -n1)
+        is_cert_crt=$(ls -t "$is_cert_dir"/*/"$is_cert_domain"/"$is_cert_domain".crt 2>/dev/null | head -n1)
         [[ $is_cert_crt && ! -f ${is_cert_crt%.crt}.key ]] && is_cert_crt=
-        if [[ $(type -P openssl) && $is_cert_crt ]] && ! openssl x509 -in $is_cert_crt -noout -checkend 0 &>/dev/null; then
+        if [[ $(type -P openssl) && $is_cert_crt ]] && ! openssl x509 -in "$is_cert_crt" -noout -checkend 0 &>/dev/null; then
             warn "($is_cert_domain) 的证书已过期, 重新申请."
             is_cert_crt=
         fi
-        if [[ ! $is_cert_crt ]]; then
+        if [[ $is_cert_crt ]]; then
+            # 复用证书必须保证 Caddy 还会续期: 没有对应站点配置时 Caddy 不会管这张证书,
+            # 补建站点 (已有站点不覆盖, 避免冲掉 tls 节点的反代配置); 没装 Caddy 先装.
+            if [[ ! $is_caddy ]]; then
+                get install-caddy
+                is_install_caddy=1
+            fi
+            [[ ! -f $is_caddy_conf/$is_cert_domain.conf ]] && create caddy cert
+            if [[ $(type -P openssl) ]] && ! openssl x509 -in "$is_cert_crt" -noout -checkend 604800 &>/dev/null; then
+                warn "($is_cert_domain) 的证书将在 7 天内到期, Caddy 应自动续期, 请确认 Caddy 正常运行且 80/443 可从公网访问."
+            fi
+        else
             [[ ! $is_caddy ]] && {
                 get install-caddy
                 is_install_caddy=1
@@ -1291,14 +1481,14 @@ get_cert() {
             msg "\n等待 Caddy 为 $(_green $is_cert_domain) 签发证书 (最长 60 秒)...\n"
             for is_tmp_i in $(seq 1 30); do
                 sleep 2
-                is_cert_crt=$(ls -t $is_cert_dir/*/$is_cert_domain/$is_cert_domain.crt 2>/dev/null | head -n1)
+                is_cert_crt=$(ls -t "$is_cert_dir"/*/"$is_cert_domain"/"$is_cert_domain".crt 2>/dev/null | head -n1)
                 [[ ! $is_cert_crt ]] && continue
                 [[ ! -f ${is_cert_crt%.crt}.key ]] && {
                     is_cert_crt=
                     continue
                 }
 
-                if [[ $(type -P openssl) ]] && ! openssl x509 -in $is_cert_crt -noout -checkend 0 &>/dev/null; then
+                if [[ $(type -P openssl) ]] && ! openssl x509 -in "$is_cert_crt" -noout -checkend 0 &>/dev/null; then
                     is_cert_crt=
                     continue
                 fi
@@ -1309,7 +1499,7 @@ get_cert() {
             }
         fi
         is_cert_key=${is_cert_crt%.crt}.key
-        is_cert_end=$(openssl x509 -in $is_cert_crt -noout -enddate 2>/dev/null | sed 's/notAfter=//')
+        is_cert_end=$(openssl x509 -in "$is_cert_crt" -noout -enddate 2>/dev/null | sed 's/notAfter=//')
         is_tls_cer=$is_cert_crt
         is_tls_key=$is_cert_key
         msg "\n受信任证书: $(_green $is_cert_crt)\n到期时间: $(_cyan ${is_cert_end:-未知}) (Caddy 会自动续期)\n"
@@ -1318,90 +1508,62 @@ get_client_json() {
         is_client_id_json=
         is_stream=
         is_client_type=${is_protocol,,}
-        is_client_insecure=',insecure:true'
+        local is_insecure_bool=true is_reality_bool=false is_client_snell_ver=4
         if [[ $is_tls_cer == $is_caddy_data/* ]] || [[ $is_caddy && $host && ! $is_no_auto_tls && $(grep -E '^(ws|h2|http|httpupgrade)$' <<<$net_type) ]]; then
-            is_client_insecure=
+            is_insecure_bool=false
         fi
-        is_client_tls=",\"tls\":{enabled:true,server_name:\"${host:-$is_addr}\"$is_client_insecure}"
-        case ${is_protocol,,} in
-        vmess)
-            is_client_id_json="server:\"$is_addr\",server_port:$port,uuid:\"$uuid\",security:\"auto\",alter_id:0"
-            ;;
-        vless)
-            is_client_id_json="server:\"$is_addr\",server_port:$port,uuid:\"$uuid\""
-            [[ $is_reality && $net_type != *http* ]] && is_client_id_json+=",flow:\"xtls-rprx-vision\""
-            ;;
-        trojan | anytls)
-            is_client_id_json="server:\"$is_addr\",server_port:$port,password:\"$password\""
-            ;;
-        hysteria2)
-            is_client_id_json="server:\"$is_addr\",server_port:$port,password:\"$password\""
-            ;;
-        tuic)
-            is_client_id_json="server:\"$is_addr\",server_port:$port,uuid:\"$uuid\",password:\"$password\",congestion_control:\"bbr\""
-            ;;
-        shadowsocks)
-            is_client_id_json="server:\"$is_addr\",server_port:$port,method:\"$ss_method\",password:\"$ss_password\""
-            ;;
-        socks | mixed)
-            [[ $is_client_type == 'mixed' ]] && is_client_type=socks
-            is_client_id_json="server:\"$is_addr\",server_port:$port,version:\"5\",username:\"$is_socks_user\",password:\"$is_socks_pass\""
-            ;;
-        snell)
-            is_client_snell_ver=4
-            [[ $is_ver == 6 ]] && is_client_snell_ver=6
-            is_client_id_json="server:\"$is_addr\",server_port:$port,psk:\"$password\",version:$is_client_snell_ver"
-            ;;
-        naive)
-            is_client_id_json="server:\"$is_addr\",server_port:$port,username:\"$is_socks_user\",password:\"$is_socks_pass\""
-            ;;
+        [[ $is_reality ]] && is_reality_bool=true
+        [[ $port =~ ^[0-9]+$ ]] || return
+        case $is_client_type in
+        vmess | vless | trojan | anytls | hysteria2 | tuic | shadowsocks | socks | mixed | snell | naive | shadowtls) ;;
         *)
-            unset is_client_tls is_client_id_json is_stream is_client_type
+            unset is_client_type
             return
             ;;
         esac
-        case $net in
-        ws)
-            is_stream=",\"transport\":{type:\"ws\",path:\"$path\""
-            [[ $host ]] && is_stream+=",headers:{host:\"$host\"}"
-            is_stream+="}"
-            ;;
-        h2 | http)
-            is_stream=",\"transport\":{type:\"http\""
-            [[ $path ]] && is_stream+=",path:\"$path\""
-            [[ $host ]] && is_stream+=",host:[\"$host\"]"
-            is_stream+="}"
-            ;;
-        httpupgrade)
-            is_stream=",\"transport\":{type:\"httpupgrade\",path:\"$path\""
-            [[ $host ]] && is_stream+=",host:\"$host\""
-            is_stream+="}"
-            ;;
-        quic)
-            is_stream=",\"transport\":{type:\"quic\"}"
-            ;;
-        esac
-        case ${is_protocol,,} in
-        vmess | vless)
-            if [[ $is_reality ]]; then
-                is_stream+=",\"tls\":{enabled:true,server_name:\"$is_servername\",utls:{enabled:true,fingerprint:\"chrome\"},reality:{enabled:true,public_key:\"$is_public_key\",short_id:\"\"}}"
-            elif [[ $net == 'quic' ]]; then
-                is_stream+=",\"tls\":{enabled:true,server_name:\"${host:-$is_addr}\",alpn:[\"h3\"]$is_client_insecure}"
-            elif [[ $host ]]; then
-                is_stream+=$is_client_tls
-            fi
-            ;;
-        trojan | anytls)
-            is_stream+=$is_client_tls
-            ;;
-        naive)
-            is_stream+=",\"tls\":{enabled:true,server_name:\"${host:-$is_addr}\"}"
-            ;;
-        hysteria2 | tuic)
-            is_stream+=",\"tls\":{enabled:true,server_name:\"${host:-$is_addr}\",alpn:[\"h3\"]$is_client_insecure}"
-            ;;
-        esac
-        unset is_client_tls is_client_insecure
+        [[ $is_client_type == 'mixed' ]] && is_client_type=socks
+        if [[ $is_client_type == 'snell' ]]; then
+            # sing-box outbound 的 version 只有 4/6: 官方说明 v5 线协议与 v4 相同
+            # (除不提供的 QUIC proxy), 故不提供 v5 client, v5 节点生成 4 即可连;
+            # v6 生成 6. 其他版本不生成, 返回空由调用方报错不支持.
+            case $is_ver in
+            4 | 5) is_client_snell_ver=4 ;;
+            6) is_client_snell_ver=6 ;;
+            *) return ;;
+            esac
+        fi
+        if [[ $is_client_type == 'shadowtls' ]]; then
+            [[ $is_stls_inner_method && $is_stls_inner_password ]] || return
+            is_client_id_json=$(jq -n --arg server "$is_addr" --argjson port "$port" --arg method "$is_stls_inner_method" --arg innerpass "$is_stls_inner_password" --arg password "$password" --argjson ver "${is_ver:-3}" --arg handshake "${is_handshake%%:*}" '[{tag:"ss-out",type:"shadowsocks",method:$method,password:$innerpass,detour:"shadowtls-out"}, ({tag:"shadowtls-out",type:"shadowtls",server:$server,server_port:$port,version:$ver,tls:{enabled:true,server_name:$handshake}} + (if $ver == 1 then {} else {password:$password} end))]')
+            return
+        fi
+        # 全部字段经 jq --arg 传入, 密码/路径含引号空格也不会搞坏 JSON
+        is_client_id_json=$(jq -n --arg type "$is_client_type" --arg server "$is_addr" --argjson port "$port" --arg uuid "$uuid" --arg password "$password" --arg username "$is_socks_user" --arg userpass "$is_socks_pass" --arg method "$ss_method" --arg sspass "$ss_password" --argjson snellver "$is_client_snell_ver" --arg net "$net" --arg nettype "$net_type" --arg host "$host" --arg path "$path" --arg servername "${host:-$is_addr}" --arg realityname "$is_servername" --arg pubkey "$is_public_key" --argjson insecure "$is_insecure_bool" --argjson reality "$is_reality_bool" '
+            {tag:"client",type:$type,server:$server,server_port:$port}
+            + (if $type == "vmess" then {uuid:$uuid,security:"auto",alter_id:0}
+               elif $type == "vless" then {uuid:$uuid} + (if $reality and (($nettype | contains("http")) | not) then {flow:"xtls-rprx-vision"} else {} end)
+               elif $type == "tuic" then {uuid:$uuid,password:$password,congestion_control:"bbr"}
+               elif $type == "shadowsocks" then {method:$method,password:$sspass}
+               elif $type == "socks" then {version:"5",username:$username,password:$userpass}
+               elif $type == "snell" then {psk:$password,version:$snellver}
+               elif $type == "naive" then {username:$username,password:$userpass}
+               else {password:$password} end)
+            + (if $net == "ws" then {transport:({type:"ws",path:$path} + (if $host != "" then {headers:{host:$host}} else {} end))}
+               elif $net == "h2" or $net == "http" then {transport:({type:"http"} + (if $path != "" then {path:$path} else {} end) + (if $host != "" then {host:[$host]} else {} end))}
+               elif $net == "httpupgrade" then {transport:({type:"httpupgrade",path:$path} + (if $host != "" then {host:$host} else {} end))}
+               elif $net == "quic" then {transport:{type:"quic"}}
+               elif $reality and ($nettype | contains("http")) then {transport:{type:"http"}}
+               else {} end)
+            + (if $type == "vmess" or $type == "vless" then
+                   if $reality then {tls:{enabled:true,server_name:$realityname,utls:{enabled:true,fingerprint:"chrome"},reality:{enabled:true,public_key:$pubkey,short_id:""}}}
+                   elif $net == "quic" then {tls:{enabled:true,server_name:$servername,alpn:["h3"],insecure:$insecure}}
+                   elif $host != "" then {tls:{enabled:true,server_name:$servername,insecure:$insecure}}
+                   else {} end
+               elif $type == "trojan" or $type == "anytls" then {tls:{enabled:true,server_name:$servername,insecure:$insecure}}
+               elif $type == "naive" then {tls:{enabled:true,server_name:$servername}}
+               elif $type == "hysteria2" or $type == "tuic" then {tls:{enabled:true,server_name:$servername,alpn:["h3"],insecure:$insecure}}
+               else {} end)
+            | if .tls and .tls.insecure == false then del(.tls.insecure) else . end')
 }
 get_install_caddy() {
         _green "\n安装 Caddy 实现自动配置 TLS.\n"
@@ -1427,7 +1589,7 @@ get_test_run() {
             return
         }
         is_no_manage_msg=1
-        if [[ ! $(pgrep -f $is_core_bin) ]]; then
+        if ! is_service_running "$is_core"; then
             _yellow "\n测试运行 $is_core_name ..\n"
             manage start &>/dev/null
             if [[ $is_run_fail == $is_core ]]; then
@@ -1440,7 +1602,7 @@ get_test_run() {
             _green "\n$is_core_name 正在运行, 跳过测试\n"
         fi
         if [[ $is_caddy ]]; then
-            if [[ ! $(pgrep -f $is_caddy_bin) ]]; then
+            if ! is_service_running caddy; then
                 _yellow "\n测试运行 Caddy ..\n"
                 manage start caddy &>/dev/null
                 if [[ $is_run_fail == 'caddy' ]]; then
@@ -1472,7 +1634,7 @@ get_file() {
         if [[ ! $is_file_str ]]; then
             readarray -d '' -t is_all_json < <(find "$is_conf_dir" -maxdepth 1 -type f -name '*.json' ! -name '*dynamic-port-*-link*' -printf '%f\0' | head -z -n 200)
         else
-            readarray -d '' -t is_all_json < <(find "$is_conf_dir" -maxdepth 1 -type f -printf '%f\0' | grep -z -F -i "$is_file_str" | grep -z -v 'dynamic-port-.*-link' | head -z -n 200)
+            readarray -d '' -t is_all_json < <(find "$is_conf_dir" -maxdepth 1 -type f -name '*.json' -printf '%f\0' | grep -z -F -i "$is_file_str" | grep -z -v 'dynamic-port-.*-link' | head -z -n 200)
         fi
         [[ ! $is_all_json ]] && err "无法找到相关的配置文件: $1"
         [[ ${#is_all_json[@]} -eq 1 ]] && is_config_file=$is_all_json && is_auto_get_config=1
@@ -1482,10 +1644,15 @@ get_file() {
         }
 }
 get_info() {
-        get file $1
+        # 先清上一个节点的状态, 否则 reality/证书域名/https 端口/ShadowTLS 内层会串到下一个节点
+        unset is_reality is_cert_domain is_tmp_https_port is_stls_detour is_stls_inner_port is_stls_inner_method is_stls_inner_password
+        is_https_port=$is_default_https_port
+        # 显式指定文件时强制重新选文件, 不能沿用上次的 is_config_file
+        [[ $1 ]] && unset is_config_file
+        get file "$1"
         if [[ $is_config_file ]]; then
             # 只去掉整行注释，值里含 // 的内容不再被截断
-            is_json_str=$(sed '/^[[:space:]]*\/\//d' $is_conf_dir/"$is_config_file")
+            is_json_str=$(sed '/^[[:space:]]*\/\//d' "$is_conf_dir/$is_config_file")
             jq -e . <<<"$is_json_str" &>/dev/null
             [[ $? != 0 ]] && err "无法读取此文件: $is_config_file"
             is_up_var_set=(null is_protocol port uuid password username ss_method ss_password door_port door_addr net_type path host is_servername is_private_key is_tls_key_json is_tls_cer_json is_ver is_psk is_handshake is_handshake_port is_public_key)
@@ -1494,7 +1661,7 @@ get_info() {
             i=0
             for is_json_q in "${is_json_queries[@]}"; do
                 ((i++))
-                export ${is_up_var_set[$i]}="$(jq -r "$is_json_q // empty" <<<"$is_json_str")"
+                printf -v "${is_up_var_set[$i]}" '%s' "$(jq -r "$is_json_q // empty" <<<"$is_json_str")"
                 [[ $is_debug ]] && msg "$i-${is_up_var_set[$i]}: ${!is_up_var_set[$i]}"
             done
             [[ $is_handshake && $is_handshake_port && $is_handshake_port != 443 ]] && is_handshake="$is_handshake:$is_handshake_port"
@@ -1503,7 +1670,7 @@ get_info() {
             [[ $is_tls_key_json ]] && is_tls_key=$is_tls_key_json
             [[ $is_tls_cer_json ]] && is_tls_cer=$is_tls_cer_json
 
-            [[ $is_tls_cer == $is_caddy_data/* ]] && is_cert_domain=$(basename $(dirname $is_tls_cer))
+            [[ $is_tls_cer == $is_caddy_data/* ]] && is_cert_domain=$(basename "$(dirname "$is_tls_cer")")
             if [[ $is_private_key ]]; then
                 is_reality=1
                 net_type+=reality
@@ -1513,11 +1680,19 @@ get_info() {
             is_socks_pass=$password
             is_config_name=$is_config_file
             if [[ $is_caddy && $host && -f $is_caddy_conf/$host.conf ]]; then
-                is_tmp_https_port=$(egrep -o "$host:[1-9][0-9]?+" $is_caddy_conf/$host.conf | sed s/.*://)
+                is_tmp_https_port=$(egrep -o "$host:[1-9][0-9]?+" "$is_caddy_conf/$host.conf" | sed s/.*://)
+            fi
+            if [[ $is_protocol == 'shadowtls' ]]; then
+                is_stls_detour=$(jq -r '.inbounds[0].detour // empty' <<<"$is_json_str")
+                if [[ $(jq -r '.inbounds[1].type // empty' <<<"$is_json_str") == 'shadowsocks' ]]; then
+                    is_stls_inner_port=$(jq -r '.inbounds[1].listen_port // empty' <<<"$is_json_str")
+                    is_stls_inner_method=$(jq -r '.inbounds[1].method // empty' <<<"$is_json_str")
+                    is_stls_inner_password=$(jq -r '.inbounds[1].password // empty' <<<"$is_json_str")
+                fi
             fi
             [[ $is_tmp_https_port ]] && is_https_port=$is_tmp_https_port
             [[ $is_client && $host && $is_https_port && $(grep -E '^(ws|h2|http|httpupgrade)$' <<<$net_type) ]] && port=$is_https_port
-            get protocol $is_protocol-$net_type
+            get protocol "$is_protocol-$net_type"
         fi
 }
 get_protocol() {
@@ -1571,7 +1746,7 @@ get_protocol() {
             [[ ! $ss_method ]] && ss_method=$is_random_ss_method
             [[ ! $ss_password ]] && {
                 ss_password=$uuid
-                [[ $(grep 2022 <<<$ss_method) ]] && ss_password=$(get ss2022)
+                [[ $(grep 2022 <<<$ss_method) ]] && ss_password=$(get ss2022 "$ss_method")
             }
             ss_method_j=$(jq -n --arg v "$ss_method" '$v')
             ss_password_j=$(jq -n --arg v "$ss_password" '$v')
@@ -1654,6 +1829,8 @@ get_protocol() {
                 json_str="version:3,users:[{password:$password_j}],$is_stls_handshake"
                 ;;
             esac
+            # 手动 detour 指向别处时保留; 自动配套的内层入站由 create server 补 detour
+            [[ $is_stls_detour && ! $is_stls_inner_port ]] && json_str="$json_str,detour:$(jq -n --arg v "$is_stls_detour" '$v')"
             ;;
         naive*)
             net=naive
@@ -1730,12 +1907,15 @@ get_host_test() {
         fi
 }
 get_ss2022() {
-        $is_core_bin generate rand 32 --base64
+        # 2022-blake3-aes-128-gcm 的密钥是 16 字节, 其余 2022 方法是 32 字节
+        local is_ss_len=32
+        [[ $1 == *128* ]] && is_ss_len=16
+        "$is_core_bin" generate rand "$is_ss_len" --base64
 }
 get_ping() {
         is_dns_type="a"
         [[ $(grep ":" <<<$ip) ]] && is_dns_type="aaaa"
-        is_host_dns=$(_wget -qO- --header="accept: application/dns-json" "https://one.one.one.one/dns-query?name=$(jq -Rn --arg v "$host" '$v|@uri')&type=$is_dns_type")
+        is_host_dns=$(_wget -t 1 -T 5 -qO- --header="accept: application/dns-json" "https://one.one.one.one/dns-query?name=$(jq -rn --arg v "$host" '$v|@uri')&type=$is_dns_type")
 }
 get_log() {
         msg "\n 提醒: 按 $(_green Ctrl + C) 退出\n"
@@ -1767,7 +1947,7 @@ get() {
         get_host_test
         ;;
     ssss | ss2022)
-        get_ss2022
+        get_ss2022 "$2"
         ;;
     ping)
         get_ping
@@ -1832,15 +2012,15 @@ info_transport() {
             fi
             is_info_uuid=$uuid
             [[ $is_protocol == 'vmess' ]] && {
-                is_vmess_url=$(jq -c '{v:2,ps:'\"AiMi-$net-$host\"',add:'\"$is_addr\"',port:'\"$is_tmp_info_port\"',id:'\"$uuid\"',aid:"0",net:'\"$net\"',host:'\"$host\"',path:'\"$path\"',tls:'\"tls\"'}' <<<{})
-                is_url=vmess://$(echo -n $is_vmess_url | base64 -w 0)
+                is_vmess_url=$(jq -cn --arg ps "AiMi-$net-$host" --arg add "$is_addr" --arg port "$is_tmp_info_port" --arg id "$uuid" --arg net "$net" --arg host "$host" --arg path "$path" '{v:2,ps:$ps,add:$add,port:$port,id:$id,aid:"0",net:$net,host:$host,path:$path,tls:"tls"}')
+                is_url=vmess://$(printf %s "$is_vmess_url" | base64 -w 0)
             } || {
                 [[ $is_protocol == "trojan" ]] && {
                     is_info_uuid=$password
                     is_can_change=(0 1 2 3 4)
                     is_info_show=(0 1 2 10 4 6 7 8)
                 }
-                is_url="$is_protocol://$is_info_uuid@$(url_addr "$host"):$is_tmp_info_port?encryption=none&security=tls&type=$net&host=$host&path=$path#AiMi-$net-$host"
+                is_url="$is_protocol://$(url_encode "$is_info_uuid")@$(url_addr "$host"):$is_tmp_info_port?encryption=none&security=tls&type=$net&host=$(url_encode "$host")&path=$(url_encode "$path")#AiMi-$net-$host"
             }
             [[ $is_caddy ]] && is_can_change+=(11)
             is_info_str=("$is_protocol" "$is_addr" "$is_tmp_info_port" "$is_info_uuid" "$net" "$host" "$path" 'tls')
@@ -1864,21 +2044,29 @@ info_transport() {
                 is_info_str+=(tls h3 true)
                 is_quic_add=",tls:\"tls\",alpn:\"h3\""
             }
-            is_vmess_url=$(jq -c "{v:2,ps:\"AiMi-${is_info_net}-$is_addr\",add:\"$is_addr\",port:\"$port\",id:\"$uuid\",aid:\"0\",net:\"${is_info_net}\",type:\"$is_type\"$is_quic_add}" <<<{})
-            is_url=vmess://$(echo -n $is_vmess_url | base64 -w 0)
+            if [[ $is_protocol == 'vmess' ]]; then
+                is_vmess_url=$(jq -cn --arg ps "AiMi-${is_info_net}-$is_addr" --arg add "$is_addr" --arg port "$port" --arg id "$uuid" --arg net "$is_info_net" --arg type "$is_type" '{v:2,ps:$ps,add:$add,port:$port,id:$id,aid:"0",net:$net,type:$type} + (if $net == "quic" then {tls:"tls",alpn:"h3"} else {} end)')
+                is_url=vmess://$(printf %s "$is_vmess_url" | base64 -w 0)
+            else
+                # 无 host 的非 VMess (如 VLESS-WS) 不能套 VMess 链接, 按自身协议拼
+                is_url="$is_protocol://$(url_encode "$uuid")@$(url_addr "$is_addr"):$port?encryption=none&security=$([[ $net == 'quic' ]] && echo tls || echo none)&type=$is_info_net"
+                [[ $path ]] && is_url+="&path=$(url_encode "$path")"
+                [[ $net == 'quic' ]] && is_url+="&alpn=h3&allowInsecure=1"
+                is_url+="#AiMi-$net-$is_addr"
+            fi
         fi
 }
 info_ss() {
         is_can_change=(0 1 4 6)
         is_info_show=(0 1 2 10 11)
-        is_url="ss://$(echo -n ${ss_method}:${ss_password} | base64 -w 0)@$(url_addr "$is_addr"):${port}#AiMi-$net-${is_addr}"
+        is_url="ss://$(printf %s "${ss_method}:${ss_password}" | base64 -w 0 | tr '+/' '-_' | tr -d '=')@$(url_addr "$is_addr"):${port}#AiMi-$net-${is_addr}"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$ss_password" "$ss_method")
 }
 info_trojan() {
         is_insecure=1
         is_can_change=(0 1 4)
         is_info_show=(0 1 2 10 4 8 20)
-        is_url="$is_protocol://$password@$(url_addr "$is_addr"):$port?type=tcp&security=tls&allowInsecure=1#AiMi-$net-$is_addr"
+        is_url="$is_protocol://$(url_encode "$password")@$(url_addr "$is_addr"):$port?type=tcp&security=tls&allowInsecure=1#AiMi-$net-$is_addr"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$password" tcp tls true)
         [[ $is_trusted_cert ]] && {
             unset is_insecure
@@ -1890,7 +2078,7 @@ info_hy() {
         is_insecure=1
         is_can_change=(0 1 4)
         is_info_show=(0 1 2 10 8 9 20)
-        is_url="$is_protocol://$password@$(url_addr "$is_addr"):$port?alpn=h3&insecure=1#AiMi-$net-$is_addr"
+        is_url="$is_protocol://$(url_encode "$password")@$(url_addr "$is_addr"):$port?alpn=h3&insecure=1#AiMi-$net-$is_addr"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$password" tls h3 true)
         [[ $is_trusted_cert ]] && {
             unset is_insecure
@@ -1902,7 +2090,7 @@ info_tuic() {
         is_insecure=1
         is_can_change=(0 1 4 5)
         is_info_show=(0 1 2 3 10 8 9 20 21)
-        is_url="$is_protocol://$uuid:$password@$(url_addr "$is_addr"):$port?alpn=h3&allow_insecure=1&congestion_control=bbr#AiMi-$net-$is_addr"
+        is_url="$is_protocol://$(url_encode "$uuid"):$(url_encode "$password")@$(url_addr "$is_addr"):$port?alpn=h3&allow_insecure=1&congestion_control=bbr#AiMi-$net-$is_addr"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$uuid" "$password" tls h3 true bbr)
         [[ $is_trusted_cert ]] && {
             unset is_insecure
@@ -1926,7 +2114,9 @@ info_reality() {
         else
             is_info_str=("$is_protocol" "$is_addr" "$port" "$uuid" "$is_net_type" reality "$is_servername" chrome "$is_public_key")
         fi
-        is_url="$is_protocol://$uuid@$(url_addr "$is_addr"):$port?encryption=none&security=reality&flow=$is_flow&type=$is_net_type&sni=$is_servername&pbk=$is_public_key&fp=chrome#AiMi-$net-$is_addr"
+        is_url="$is_protocol://$(url_encode "$uuid")@$(url_addr "$is_addr"):$port?encryption=none&security=reality"
+        [[ $is_flow ]] && is_url+="&flow=$is_flow"
+        is_url+="&type=$is_net_type&sni=$(url_encode "$is_servername")&pbk=$(url_encode "$is_public_key")&fp=chrome#AiMi-$net-$is_addr"
 }
 info_direct() {
         is_can_change=(0 1 7 8)
@@ -1937,13 +2127,13 @@ info_socks() {
         is_can_change=(0 1 12 4)
         is_info_show=(0 1 2 19 10)
         is_info_str=("$is_protocol" "$is_addr" "$port" "$is_socks_user" "$is_socks_pass")
-        is_url="socks://$(echo -n ${is_socks_user}:${is_socks_pass} | base64 -w 0)@$(url_addr "$is_addr"):${port}#AiMi-$net-${is_addr}"
+        is_url="socks://$(printf %s "${is_socks_user}:${is_socks_pass}" | base64 -w 0 | tr '+/' '-_' | tr -d '=')@$(url_addr "$is_addr"):${port}#AiMi-$net-${is_addr}"
 }
 info_anytls() {
         is_insecure=1
         is_can_change=(0 1 4)
         is_info_show=(0 1 2 10 4 8 20)
-        is_url="$is_protocol://$password@$(url_addr "$is_addr"):$port?type=tcp&security=tls&allowInsecure=1#AiMi-$net-$is_addr"
+        is_url="$is_protocol://$(url_encode "$password")@$(url_addr "$is_addr"):$port?type=tcp&security=tls&allowInsecure=1#AiMi-$net-$is_addr"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$password" tcp tls true)
         [[ $is_trusted_cert ]] && {
             unset is_insecure
@@ -1955,7 +2145,7 @@ info_mixed() {
         is_can_change=(0 1 12 4)
         is_info_show=(0 1 2 19 10)
         is_info_str=("$is_protocol" "$is_addr" "$port" "$is_socks_user" "$is_socks_pass")
-        is_url="socks://$(echo -n ${is_socks_user}:${is_socks_pass} | base64 -w 0)@$(url_addr "$is_addr"):${port}#AiMi-$net-${is_addr}"
+        is_url="socks://$(printf %s "${is_socks_user}:${is_socks_pass}" | base64 -w 0 | tr '+/' '-_' | tr -d '=')@$(url_addr "$is_addr"):${port}#AiMi-$net-${is_addr}"
 }
 info_snell() {
         is_can_change=(0 1 4)
@@ -1967,12 +2157,18 @@ info_shadowtls() {
         is_can_change=(0 1 4)
         is_info_show=(0 1 2 22 6 10)
         is_info_str=("$is_protocol" "$is_addr" "$port" "$is_ver" "$is_handshake" "$password")
-        is_no_url_tips="ShadowTLS 需要与内层协议 (Trojan/Shadowsocks 等) 链式使用, 无法生成单一 URL."
+        if [[ $is_stls_inner_method && $is_stls_inner_password ]]; then
+            is_no_url_tips="ShadowTLS 内层 Shadowsocks: 加密方式 $is_stls_inner_method, 密码 $is_stls_inner_password (客户端用 Shadowsocks 出站 detour 到 ShadowTLS 出站, 或用 $is_sh_name client 命令生成客户端配置)."
+        elif [[ $is_stls_detour ]]; then
+            is_no_url_tips="ShadowTLS 已手动 detour 到 ($is_stls_detour), 客户端需与内层协议链式使用, 无法生成单一 URL."
+        else
+            is_no_url_tips="ShadowTLS 需要与内层协议链式使用, 无法生成单一 URL (执行 fix 可自动补内层 Shadowsocks)."
+        fi
 }
 info_naive() {
         is_can_change=(0 1 12 4)
         is_info_show=(0 1 2 19 10 8 20)
-        is_url="naive+https://$is_socks_user:$is_socks_pass@$(url_addr "$is_addr"):$port#AiMi-$net-$is_addr"
+        is_url="naive+https://$(url_encode "$is_socks_user"):$(url_encode "$is_socks_pass")@$(url_addr "$is_addr"):$port#AiMi-$net-$is_addr"
         is_info_str=("$is_protocol" "$is_addr" "$port" "$is_socks_user" "$is_socks_pass" tls true)
         [[ $is_trusted_cert ]] && {
             array_del_pair is_info_show is_info_str 20
@@ -1980,8 +2176,11 @@ info_naive() {
         is_naive_tips=1
 }
 info() {
-    if [[ ! $is_protocol ]]; then
-        get info $1
+    # 先清上一个节点的展示状态, 否则无 URL 的协议会显示上一个节点的链接
+    unset is_url is_insecure is_no_url_tips is_naive_tips is_quic_add is_tcp_http is_flow is_can_change is_info_show is_info_str is_vmess_url
+    # 带参数时强制加载该文件; 无参数时用刚添加节点的当前状态
+    if [[ $1 || ! $is_protocol ]]; then
+        get info "$1"
     fi
     is_trusted_cert=
     [[ $is_tls_cer == $is_caddy_data/* ]] && is_trusted_cert=1
@@ -2027,7 +2226,7 @@ info() {
         info_naive
         ;;
     esac
-    [[ $is_dont_show_info || $is_gen || $is_dont_auto_exit ]] && return
+    [[ $is_dont_show_info || $is_gen || $is_dont_auto_exit || $is_fix_all ]] && return
     msg "-------------- $is_config_name -------------"
     for ((i = 0; i < ${#is_info_show[@]}; i++)); do
         a=${info_list[${is_info_show[$i]}]}
@@ -2038,10 +2237,10 @@ info() {
         fi
         msg "$a $tt= \e[${is_color}m${is_info_str[$i]}\e[0m"
     done
-    is_relay_server=$(jq -r '[.outbounds[]? | select(.tag | startswith("relay-"))][0].server // empty' $is_conf_dir/$is_config_name 2>/dev/null)
+    is_relay_server=$(jq -r '[.outbounds[]? | select(.tag | startswith("relay-"))][0].server // empty' "$is_conf_dir/$is_config_name" 2>/dev/null)
     if [[ $is_relay_server ]]; then
-        is_relay_server_port=$(jq -r '[.outbounds[]? | select(.tag | startswith("relay-"))][0].server_port' $is_conf_dir/$is_config_name)
-        is_relay_server_password=$(jq -r '[.outbounds[]? | select(.tag | startswith("relay-"))][0].password' $is_conf_dir/$is_config_name)
+        is_relay_server_port=$(jq -r '[.outbounds[]? | select(.tag | startswith("relay-"))][0].server_port' "$is_conf_dir/$is_config_name")
+        is_relay_server_password=$(jq -r '[.outbounds[]? | select(.tag | startswith("relay-"))][0].password' "$is_conf_dir/$is_config_name")
         msg "------------- 中转 (Relay) -------------"
         for v in "13:$is_relay_server" "14:$is_relay_server_port" "10:$is_relay_server_password"; do
             idx=${v%%:*}
@@ -2068,7 +2267,7 @@ info() {
     fi
     [[ $is_no_url_tips ]] && warn "$is_no_url_tips"
     if [[ -f $is_tls_cer && $is_tls_cer == $is_caddy_data/* ]]; then
-        is_tmp_cert_end=$(openssl x509 -in $is_tls_cer -noout -enddate 2>/dev/null | sed 's/notAfter=//')
+        is_tmp_cert_end=$(openssl x509 -in "$is_tls_cer" -noout -enddate 2>/dev/null | sed 's/notAfter=//')
         msg "证书 (certificate) \t= $(_green 受信任) $is_tls_cer${is_tmp_cert_end:+ (到期: $is_tmp_cert_end)}"
     fi
     [[ $is_naive_tips && $is_tls_cer != $is_caddy_data/* ]] && {
@@ -2083,6 +2282,7 @@ info() {
     footer_msg
 }
 footer_msg() {
+    refresh_status
     [[ $is_core_stop && ! $is_new_json ]] && warn "$is_core_name 当前处于停止状态."
     [[ $is_caddy_stop && $host ]] && warn "Caddy 当前处于停止状态."
     msg "----------纯净无广告----------"
@@ -2163,14 +2363,12 @@ update() {
 }
 is_main_menu() {
     while :; do
+        refresh_status
         msg "\n------------- $is_sh_name script $is_sh_ver by $author -------------"
         msg "$is_core_name $is_core_ver: $is_core_status"
         is_main_start=1
-        # 每轮菜单先清掉上一轮操作留下的单节点状态，避免串到下一个操作
-        # （删/改/查留下的 is_config_file、is_protocol、is_up_var_set 等）。
-        # is_tls_key/is_tls_cer/is_https_port 是 init 默认值，只恢复、不 unset。
-        unset json_str net is_protocol is_users is_json_add is_tls_json is_path_host_json is_servername is_private_key is_public_key port uuid password ss_password ss_method path host door_addr door_port is_socks_user is_socks_pass is_ver is_psk is_handshake is_reality net_type is_cert_domain username is_json_str is_add_out is_new_json is_listen_val is_tmp_https_port old_host is_use_tls is_install_caddy is_config_name is_config_file is_up_var_set is_no_del_msg is_tcp_http is_no_url_tips is_naive_tips is_quic_add
-        is_tls_key=$is_core_dir/bin/tls.key is_tls_cer=$is_core_dir/bin/tls.cer is_https_port=443
+        # 每轮菜单先清掉上一轮操作留下的单节点状态, 避免串到下一个操作
+        reset_node_state
         ask mainmenu
         case $REPLY in
     1)
@@ -2190,8 +2388,7 @@ is_main_menu() {
         ;;
     6)
         ask list is_do_manage "启动 停止 重启"
-        manage $REPLY &
-        msg "\n管理状态执行: $(_green $is_do_manage)\n"
+        manage "$REPLY" && msg "\n管理状态执行: $(_green $is_do_manage)\n"
         ;;
     7)
         is_tmp_list=("更新$is_core_name" "更新脚本")
@@ -2239,22 +2436,28 @@ is_main_menu() {
     done
 }
 main() {
+    # 管理类命令要写 /etc 与 systemctl, 非 root 直接报错; 只读命令放行
+    case $1 in
+    h | help | --help | v | ver | version | s | status | ip | gen | ssss | ss2022 | pbk | generate | check | format | completion) ;;
+    *) [[ $EUID -ne 0 ]] && err "请使用 root 运行: sudo $is_sh_name ${1:-main}" ;;
+    esac
     case $1 in
     a | add | gen | no-auto-tls)
         [[ $1 == 'gen' ]] && is_gen=1
         [[ $1 == 'no-auto-tls' ]] && is_no_auto_tls=1
-        add ${@:2}
+        add "${@:2}"
         ;;
     relay)
-        add_relay ${@:2}
+        add_relay "${@:2}"
         ;;
     bin | pbk | check | completion | format | generate | geoip | geosite | merge | rule-set | run | tools)
         is_run_command=$1
         if [[ $1 == 'bin' ]]; then
-            $is_core_bin ${@:2}
+            "$is_core_bin" "${@:2}"
         else
             [[ $is_run_command == 'pbk' ]] && is_run_command="generate reality-keypair"
-            $is_core_bin $is_run_command ${@:2}
+            # $is_run_command 可能是两个词 (generate reality-keypair), 不能加引号
+            "$is_core_bin" $is_run_command "${@:2}"
         fi
         ;;
     bbr)
@@ -2262,37 +2465,45 @@ main() {
         _try_enable_bbr
         ;;
     c | config | change)
-        change ${@:2}
+        change "${@:2}"
         ;;
     cert)
-        get cert $2
+        get cert "$2"
         ;;
     client)
-        create client $2
+        create client "$2"
         ;;
     d | del | rm)
-        del $2
+        del "$2"
         ;;
     dd | ddel | fix | fix-all)
         case $1 in
         fix)
             [[ $2 ]] && {
-                change $2 full
+                change "$2" full
             } || {
                 is_change_id=full && change
             }
             return
             ;;
         fix-all)
-            is_dont_auto_exit=1
             is_no_restart=1
             msg
             readarray -d '' -t is_fix_list < <(find "$is_conf_dir" -maxdepth 1 -type f -name '*.json' ! -name '*dynamic-port-*-link*' -printf '%f\0')
+            is_fix_ok=0
+            is_fix_fail=0
             for v in "${is_fix_list[@]}"; do
                 msg "fix: $v"
-                change $v full
+                # 每个节点在子shell 里修: err 直接退出子shell跳过该节点 (不再带着旧状态继续写坏文件),
+                # 状态也不会串到下一个节点; 原文件由原子写+备份保护.
+                if ( unset is_dont_auto_exit; reset_node_state; is_no_restart=1; is_fix_all=1; change "$v" full ); then
+                    ((is_fix_ok++))
+                else
+                    ((is_fix_fail++))
+                    warn "fix 失败, 已跳过: $v"
+                fi
             done
-            _green "\nfix 完成.\n"
+            _green "\nfix 完成: 成功 $is_fix_ok, 失败 $is_fix_fail.\n"
             ;;
         *)
             is_dont_auto_exit=1
@@ -2300,24 +2511,27 @@ main() {
             [[ ! $2 ]] && {
                 err "无法找到需要删除的参数"
             } || {
-                for v in ${@:2}; do
-                    del $v
+                for v in "${@:2}"; do
+                    unset is_config_file
+                    del "$v"
                 done
             }
             ;;
         esac
         is_dont_auto_exit=
         is_no_restart=
-        manage restart &
-        [[ $is_del_host ]] && manage restart caddy &
+        manage restart
+        [[ $is_del_host ]] && manage restart caddy
+        [[ ${is_fix_fail:-0} -gt 0 ]] && return 1
+        return 0
         ;;
     dns)
         load dns.sh
-        dns_set ${@:2}
+        dns_set "${@:2}"
         ;;
     debug)
         is_debug=1
-        get info $2
+        get info "$2"
         warn "如果需要复制; 请把 *uuid, *password, *host, *key 的值改写, 以避免泄露."
         ;;
     fix-config.json)
@@ -2327,24 +2541,24 @@ main() {
         if [[ $is_caddy ]]; then
             load caddy.sh
             caddy_config new
-            manage restart caddy &
+            manage restart caddy
             _green "\nfix 完成.\n"
         else
             err "无法执行此操作"
         fi
         ;;
     i | info)
-        info $2
+        info "$2"
         ;;
     ip)
         get_ip
-        msg $ip
+        msg "$ip"
         ;;
-    log)
-        get $@
+    log | logerr)
+        get "$@"
         ;;
     url)
-        url_show $@
+        url_show "$@"
         ;;
     un | uninstall)
         uninstall
@@ -2357,24 +2571,25 @@ main() {
             is_update_name=sh
             is_update_ver=
         }
-        update $is_update_name $is_update_ver
+        update "$is_update_name" "$is_update_ver"
         ;;
     ssss | ss2022)
-        get $@
+        get "$@"
         ;;
     s | status)
+        refresh_status
         msg "\n$is_core_name $is_core_ver: $is_core_status\n"
         [[ $is_caddy ]] && msg "Caddy $is_caddy_ver: $is_caddy_status\n"
         ;;
     start | stop | r | restart)
         [[ $2 && $2 != 'caddy' ]] && err "无法识别 ($2), 请使用: $is_sh_name $1 [caddy]"
-        manage $1 $2 &
+        manage "$1" "$2"
         ;;
     t | test)
         get test-run
         ;;
     reinstall)
-        get $1
+        get "$1"
         ;;
     get-port)
         get_port
@@ -2389,15 +2604,15 @@ main() {
         ;;
     h | help | --help)
         load help.sh
-        show_help ${@:2}
+        show_help "${@:2}"
         ;;
     *)
         is_try_change=1
-        change test $1
+        change test "$1"
         if [[ $is_change_id ]]; then
             unset is_try_change
             [[ $2 ]] && {
-                change $2 $1 ${@:3}
+                change "$2" "$1" "${@:3}"
             } || {
                 change
             }

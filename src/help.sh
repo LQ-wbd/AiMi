@@ -1,7 +1,7 @@
 show_help() {
-    case $1 in
+    case "$1" in
     api | x25519 | tls | run | uuid | version)
-        $is_core_bin help $1 ${@:2}
+        "$is_core_bin" help "$1" "${@:2}"
         ;;
     *)
         msg "$is_sh_name script $is_sh_ver by $author"
@@ -21,15 +21,16 @@ show_help() {
             "       add snell [port] [psk] [version]            添加 Snell 配置 (版本 5 或 6)"
             "       add shadowtls [port] [pass] [ver] [shake]   添加 ShadowTLS 配置 (版本 1/2/3, 需内层协议)"
             "       add naive [port] [username] [password] [domain]  添加 Naive 配置 (必须给域名申请证书, 客户端无法跳过校验)"
-            "       [domain]                                    可选: 末尾加域名自动申请受信任证书 (其余协议自签即可, 仅 naive 必须)"
-            "   cert [domain]                                   申请并复用受信任证书 (Caddy 自动续期)"
+            "       [domain]                                    可选: trojan/hysteria2/tuic/anytls/naive 末尾加域名申请受信任证书 (naive 必须, 其余可自签)"
+            "   cert [domain]                                   申请受信任证书; 已有未过期证书则复用 (复用不新建站点, 续期需该域名已有 Caddy 站点)"
             "   relay [name] [args...]                         添加中转; 指定节点则直接修改, 否则创建独立中转"
             "   c, change [name] [option] [args... | auto]      更改配置"
             "   d, del [name]                                   删除配置**"
             "   i, info [name]                                  查看配置"
-            "   client [name]                                   生成对应的 $is_core_name 客户端配置 (需 $is_core_name >= 1.13.0)"
+            "   client [name]                                   生成对应的 $is_core_name 客户端配置 (Naive 需 >= 1.13.0, Snell 需 >= 1.14.0)"
             "   url [name]                                      URL 信息"
             "   log                                             查看日志"
+            "   logerr                                          只看报错日志"
             "更改:"
             "   full [name] [...]                               更改多个参数"
             "   id [name] [uuid | auto]                         更改 UUID"
@@ -85,7 +86,7 @@ show_help() {
             msg "$v"
         done
         msg "谨慎使用 del, ddel, 此选项会直接删除配置; 无需确认"
-        msg "反馈问题) $(msg_ul https://github.com/${is_sh_repo}/issues) "
+        msg "反馈问题) $(msg_ul "https://github.com/${is_sh_repo}/issues") "
         ;;
     esac
 }

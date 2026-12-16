@@ -104,7 +104,7 @@ GITHUB_MIRROR=https://ghproxy.com/https://github.com bash <(curl -Ls https://raw
 
 | 内容 | 位置 |
 | --- | --- |
-| 管理命令 | `AiMi`（另有中文别名 `万物`，两个都能用） |
+| 管理命令 | `AiMi`（`/usr/local/bin/AiMi` 软链，另在 `.bashrc` 里有同名 alias；还有中文软链 `万物`，两个都能用） |
 | sing-box 二进制 | `/etc/sing-box/bin/sing-box` |
 | 脚本目录 | `/etc/sing-box/sh/`（`AiMi.sh` 与 `src/`） |
 | 节点配置目录 | `/etc/sing-box/conf/` |
@@ -179,7 +179,7 @@ AiMi url Trojan-443       # 只显示指定节点的分享链接
 AiMi client VLESS-REALITY-443
 ```
 
-输出一份 sing-box 客户端配置 JSON（出站部分），需要 sing-box 核心版本 >= 1.13.0。
+输出一份 sing-box 客户端配置 JSON（出站部分）。客户端 sing-box 版本需支持对应协议：Naive 需 >= 1.13.0，Snell 需 >= 1.14.0，其余协议按客户端实际支持情况。
 
 ## 4. 命令详解
 
@@ -213,7 +213,7 @@ AiMi add reality
 ```bash
 AiMi add trojan 443 密码 example.com
 AiMi add ss 8388 密码 2022-blake3-aes-128-gcm
-AiMi add vmess 10086
+AiMi add ws 10086        # VMess-WS（没有 vmess 这个别名）
 AiMi add snell 12345 psk 5
 AiMi add naive 443 用户名 密码 example.com
 ```
@@ -228,19 +228,19 @@ AiMi add ss auto auto
 
 几点说明：
 
-- 带域名的 TLS 节点（`*TLS`、`naive` 等）会自动装 Caddy（如果还没装）并申请受信任证书；域名必须已解析到本机 IP，且 80 / 443 端口能从公网访问，否则证书申请失败。
+- 带域名的 TLS 节点（`*TLS`）和末尾加域名的 `trojan` / `hysteria2` / `tuic` / `anytls` / `naive` 会自动装 Caddy（如果还没装）并申请受信任证书；域名必须已解析到本机 IP，且 80 / 443 端口能从公网访问，否则证书申请失败（见 7.7）。
 - 没给域名时节点用自签证书公网监听，客户端要跳过证书校验才能连。
 - Naive 必须给域名，不给会直接报错。
 - Shadowsocks 用 2022 系列加密方式时，密码必须符合格式要求，不符合会警告并自动换一个可用密码；也可以先用 `AiMi ss2022` 生成。
 - `gen` 命令和 `add` 参数一样，但只显示生成的 JSON，不创建文件（见 4.6）。
 
-**`cert [domain]` —— 申请并复用受信任证书（Caddy 自动续期）**
+**`cert [domain]` —— 申请 / 复用受信任证书**
 
 ```bash
 AiMi cert example.com
 ```
 
-先看 Caddy 的证书目录里有没有该域名未过期的证书，有就直接复用并显示到期时间；没有就自动装 Caddy（如果还没装）并申请，最长等 60 秒。申请失败时会提示检查：域名是否已解析到本机 IP、80 与 443 端口是否可从公网访问、Caddy 是否正常运行。
+先看 Caddy 的证书目录里有没有该域名未过期的证书，有就直接复用并显示到期时间；没有就自动装 Caddy（如果还没装）、建站点并申请，最长等 60 秒。注意：复用已有证书时不会新建 Caddy 站点，证书续期只在该域名已有 Caddy 站点时才由 Caddy 自动完成；如果站点已被删掉、只剩证书文件，复用不会保证续期，到期前需重新申请（或先建好该域名的 Caddy 站点）。申请失败时会提示检查：域名是否已解析到本机 IP、80 与 443 端口是否可从公网访问、Caddy 是否正常运行。
 
 **`relay [name] [args...]` —— 添加中转**
 
@@ -282,7 +282,7 @@ AiMi info VLESS-REALITY-443
 AiMi client VLESS-REALITY-443
 ```
 
-输出该节点的 sing-box 客户端出站 JSON，需要 sing-box 核心版本 >= 1.13.0。不支持的节点会报错。
+输出该节点的 sing-box 客户端出站 JSON。客户端版本需支持对应协议：Naive 需 >= 1.13.0，Snell 需 >= 1.14.0。不支持生成客户端配置的节点（如 ShadowTLS）会报错。
 
 **`url [name]` —— 只显示分享链接**
 
@@ -351,7 +351,7 @@ AiMi dns set https://dns.example.com/dns-query
 AiMi dns none       # 清空 DNS 设置
 ```
 
-自定义地址支持 `udp` / `tcp` / `tls` / `https` / `quic` / `h3` 等写法，也支持 `地址:端口` 和 IPv6 方括号（例如 `tls://[2606:4700:4700::1111]:853`）；DoH / DoH3 不写路径时默认补 `/dns-query`。sing-box 版本 >= 1.14 时自动用新版 DNS 配置格式。
+自定义地址支持 `udp` / `tcp` / `tls` / `https` / `quic` / `h3` 等写法，也支持 `地址:端口` 和 IPv6 方括号（例如 `tls://[2606:4700:4700::1111]:853`）；DoH / DoH3 不写路径时默认补 `/dns-query`。sing-box 版本 >= 1.14 时自动用新版 DNS 配置格式，第一个自定义服务器同时设为默认 DNS（`dns.final`）和出站域名解析（`route.default_domain_resolver`）；旧版格式以第一个服务器为默认。设置时会清掉残留的 `dns.rules` / `dns.final`，非法地址直接报错、不写配置。
 
 改完 DNS 会自动重启 sing-box，重启成功才报“已更新”，失败会提示检查。
 
@@ -484,13 +484,14 @@ AiMi reinstall
 
 | 情况 | 规则 | 例子 |
 | --- | --- | --- |
-| 有域名 | `协议-域名.json` | `VLESS-WS-TLS-example.com.json`、`Trojan-example.com.json` |
+| `*TLS` 节点（域名是节点主机名） | `协议-域名.json` | `VLESS-WS-TLS-example.com.json`、`Trojan-WS-TLS-example.com.json` |
 | 无域名 | `协议-端口.json` | `Trojan-443.json`、`VLESS-REALITY-8443.json`、`Shadowsocks-8388.json` |
 | 中转节点 | `协议-Relay-端口.json` | `Trojan-Relay-8443.json`、`Hysteria2-Relay-443.json` |
 
 几点说明：
 
 - 协议名用的是第 1 节协议列表里的完整写法，例如 `VLESS-WS-TLS`、`Shadowsocks`、`Hysteria2`。
+- `trojan` / `hysteria2` / `tuic` / `anytls` / `naive` 末尾加的域名只是用来申请受信任证书，不进文件名，这类节点仍按 `协议-端口.json` 命名，例如带域名的 Trojan 仍是 `Trojan-443.json`，不是 `Trojan-example.com.json`。
 - 配置文件里的 inbound `tag` 和文件名保持一致，都是这个名字。
 - **改端口或改域名后，文件名会跟着变**：先写好新文件，再删掉旧文件。所以 `AiMi port Trojan-443 8443` 执行完，节点名就变成 `Trojan-8443`，之后要用新名字来操作它。
 - 不要直接改文件名，改了文件名和文件里的 `tag` 就对不上了；改名、改端口、改域名都用 `change` 命令。
@@ -528,8 +529,8 @@ AiMi reinstall
 
 两种方式：
 
-1. **加节点时自动申请**：加带域名的 TLS 节点（例如 `AiMi add trojan 443 密码 example.com`）时，脚本会自动装 Caddy（如果还没装），用 Caddy 申请受信任证书，Caddy 会自动续期。
-2. **单独申请**：`AiMi cert example.com`。Caddy 证书目录里已有该域名未过期的证书时直接复用，并显示到期时间；没有就申请，最长等 60 秒。
+1. **加节点时自动申请**：加带域名的 TLS 节点（例如 `AiMi add trojan 443 密码 example.com`）时，脚本会自动装 Caddy（如果还没装），用 Caddy 申请受信任证书；该域名留有 Caddy 站点时，Caddy 会自动续期。
+2. **单独申请**：`AiMi cert example.com`。Caddy 证书目录里已有该域名未过期的证书时直接复用，并显示到期时间；没有就建站点申请，最长等 60 秒。复用时不新建站点：若该域名已没有 Caddy 站点，只剩证书文件，Caddy 不会为它自动续期，到期前需重新申请。
 
 申请失败时按提示检查三点：域名是否已解析到本机 IP、80 与 443 端口是否能从公网访问、Caddy 是否正常运行（`systemctl status caddy`）。
 
@@ -570,7 +571,7 @@ AiMi test
 
 ### 7.7 加带域名的 TLS 节点时提示 80 / 443 端口被占用
 
-如果 80 或 443 端口已被占用，首次安装 Caddy 时脚本会提示改用随机出来的非标准端口做自动 TLS，并让按回车确认是否继续。也可以改用 `no-auto-tls` 方式添加，不走 Caddy 自动配置 TLS：
+如果 80 或 443 端口已被占用，首次安装 Caddy 时脚本会提示改用随机出来的非标准端口，并让按回车确认是否继续。但要注意：证书首次签发时，CA 的 HTTP-01 / TLS-ALPN-01 验证必须能从公网访问到本机的 80 / 443 端口，非标准端口一般过不了验证、申请不到新证书（已有未过期证书、或公网 80 / 443 能转发到这些端口时除外）。更稳妥的做法是先释放 80 / 443 端口再申请；也可以改用 `no-auto-tls` 方式添加，不走 Caddy 自动配置 TLS：
 
 ```bash
 AiMi no-auto-tls VLESS-WS-TLS
@@ -608,7 +609,7 @@ AiMi un
 
 - 如果装了 Caddy，会让选只卸载 sing-box，还是 sing-box 和 Caddy 一起卸载。
 - 只卸载 sing-box 时，Caddy 和它的配置、证书会保留。
-- 卸载会删除 `/etc/sing-box`（含脚本、节点配置、主配置）、日志目录、`/usr/local/bin/AiMi` 软链、systemd 服务和 `.bashrc` 里的 `AiMi` / `万物` alias。
+- 卸载会删除 `/etc/sing-box`（含脚本、节点配置、主配置）、日志目录、`/usr/local/bin/AiMi` 与 `/usr/local/bin/万物` 软链、systemd 服务和 `.bashrc` 里的 `AiMi` alias（`万物` 是软链，不是 alias）。
 
 > 注意：卸载会删除 `/etc/sing-box` 下的全部节点配置。卸载前如果想保留配置，先把配置目录拷出来，例如：
 >
