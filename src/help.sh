@@ -33,7 +33,7 @@ show_help() {
             "   d, del [name]                                   删除配置** (命令行无确认, 主菜单删除会暂停确认)"
             "   i, info [name]                                  查看配置"
             "   client [name]                                   生成对应的 $is_core_name 客户端配置 (Direct 不支持; Naive 需 >= 1.13.0, Snell 需 >= 1.14.0)"
-            "   url [name]                                      分享链接 (编码和不编码两种; Snell/ShadowTLS/Direct 无链接)"
+            "   url [name]                                      分享链接 (Snell/ShadowTLS/Direct 无链接)"
             "   log                                             查看日志"
             "   logerr                                          只看报错日志"
             "更改:"
